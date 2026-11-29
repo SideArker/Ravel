@@ -49,6 +49,10 @@ pub enum Command {
         fingerprint: String,
         layout: Layout,
     },
+    SetClipboardSync {
+        fingerprint: String,
+        enabled: bool,
+    },
     SetName(String),
     SetHideTray(bool),
     SetHandoffSettings(crate::store::HandoffSettings),
@@ -99,6 +103,7 @@ struct Endpoint {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
 enum WireCommand {
+    Show,
     OfferPin,
     CancelPin,
     Enable,
@@ -119,6 +124,10 @@ enum WireCommand {
     Layout {
         fingerprint: String,
         layout: Layout,
+    },
+    SetClipboardSync {
+        fingerprint: String,
+        enabled: bool,
     },
     SetName(String),
     SetHideTray(bool),
@@ -195,6 +204,13 @@ impl WireCommand {
             } => Self::Layout {
                 fingerprint,
                 layout,
+            },
+            Command::SetClipboardSync {
+                fingerprint,
+                enabled,
+            } => Self::SetClipboardSync {
+                fingerprint,
+                enabled,
             },
             Command::SetName(name) => Self::SetName(name),
             Command::SetHideTray(hide) => Self::SetHideTray(hide),
@@ -510,7 +526,19 @@ async fn write_wire<W: tokio::io::AsyncWrite + Unpin>(
 
 struct ServerRequest(WireCommand);
 
-pub async fn serve(mut worker: Worker, directory: PathBuf) -> Result<()> {
+pub async fn serve(worker: Worker, directory: PathBuf) -> Result<()> {
+    let (states, _) = std::sync::mpsc::channel();
+    let (_actions, actions_rx) = mpsc::channel(1);
+    serve_with_tray(worker, directory, states, actions_rx).await
+}
+
+pub(crate) async fn serve_with_tray(
+    mut worker: Worker,
+    directory: PathBuf,
+    tray: std::sync::mpsc::Sender<crate::tray::State>,
+    mut tray_actions: mpsc::Receiver<crate::tray::Action>,
+) -> Result<()> {
+    let mut tray_state = crate::tray::State::default();
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = Endpoint {
         port: listener.local_addr()?.port(),
@@ -544,6 +572,13 @@ pub async fn serve(mut worker: Worker, directory: PathBuf) -> Result<()> {
             }
             event = worker.events.recv() => {
                 let Some(event) = event else { break; };
+                match &event {
+                    Event::Connections(peers) => tray_state.connections = peers.len(),
+                    Event::Enabled(enabled) => tray_state.enabled = *enabled,
+                    Event::Preferences { hide_tray, .. } => tray_state.hidden = *hide_tray,
+                    _ => {}
+                }
+                let _ = tray.send(tray_state);
                 let exited = matches!(&event, Event::Exited(_));
                 if let Some(wire) = wire_event(event, &mut next_confirmation, &pending) {
                     if let Some(key) = wire.cache_key() {
@@ -558,18 +593,32 @@ pub async fn serve(mut worker: Worker, directory: PathBuf) -> Result<()> {
             request = requests_rx.recv() => {
                 let Some(ServerRequest(command)) = request else { continue; };
                 match command {
+                    WireCommand::Show => { let _ = events_tx.send(WireEvent::Show); }
                     WireCommand::ConfirmResponse { id, answer } => {
                         if let Some(reply) = pending.lock().unwrap().remove(&id) { let _ = reply.send(answer); }
                         snapshots.lock().unwrap().remove(&format!("confirm-{id}"));
                     }
                     WireCommand::StopSharing => worker.stop(),
-                    command => if let Some(command) = worker_command(command) {
-                        if let Err(error) = worker.command(command) {
+                    command => if let Some(command) = worker_command(command)
+                        && let Err(error) = worker.command(command) {
                             let wire = WireEvent::Status(error.to_string());
                             snapshots.lock().unwrap().insert("status".into(), wire.clone());
                             let _ = events_tx.send(wire);
+                    }
+                }
+            }
+            Some(action) = tray_actions.recv() => {
+                use crate::tray::Action;
+                match action {
+                    Action::Open => {
+                        if let Err(error) = open_gui(&directory) {
+                            eprintln!("[ravel] Cannot open GUI: {error}");
                         }
                     }
+                    Action::ToggleSharing if tray_state.enabled => worker.stop(),
+                    Action::ToggleSharing => { let _ = worker.command(Command::Enable); }
+                    Action::Hide => { let _ = worker.command(Command::SetHideTray(true)); }
+                    Action::Quit => break,
                 }
             }
             _ = cleanup.tick() => {
@@ -585,6 +634,19 @@ pub async fn serve(mut worker: Worker, directory: PathBuf) -> Result<()> {
     let _ = std::fs::remove_file(endpoint_path);
     drop(worker);
     result
+}
+
+fn open_gui(directory: &std::path::Path) -> Result<()> {
+    // --gui acquires the existing GUI lock and uses authenticated daemon IPC.
+    // A second GUI invocation restores the existing window through request_show.
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--gui")
+        .arg("--state-dir")
+        .arg(directory)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 fn wire_event(
@@ -716,12 +778,21 @@ fn worker_command(command: WireCommand) -> Option<Command> {
             fingerprint,
             layout,
         },
+        WireCommand::SetClipboardSync {
+            fingerprint,
+            enabled,
+        } => Command::SetClipboardSync {
+            fingerprint,
+            enabled,
+        },
         WireCommand::SetName(name) => Command::SetName(name),
         WireCommand::SetHideTray(hide) => Command::SetHideTray(hide),
         WireCommand::SetHandoffSettings(settings) => Command::SetHandoffSettings(settings),
         WireCommand::MarkAutostartPrompted => Command::MarkAutostartPrompted,
         WireCommand::TakeControl => Command::TakeControl,
-        WireCommand::StopSharing | WireCommand::ConfirmResponse { .. } => return None,
+        WireCommand::Show | WireCommand::StopSharing | WireCommand::ConfirmResponse { .. } => {
+            return None;
+        }
     })
 }
 struct Context {
@@ -1020,6 +1091,14 @@ async fn work(
                         if result.is_ok() {
                             ctx.trusted_update();
                             let _ = ctx.hub.try_send(HubCommand::UpdateLayout { fingerprint, layout });
+                        }
+                        result
+                    },
+                    Command::SetClipboardSync { fingerprint, enabled } => {
+                        let result = ctx.store.borrow_mut().set_clipboard_sync(&fingerprint, enabled);
+                        if result.is_ok() {
+                            ctx.trusted_update();
+                            let _ = ctx.hub.try_send(HubCommand::RefreshClipboard);
                         }
                         result
                     },
@@ -1456,7 +1535,39 @@ pub fn request_shutdown(directory: &std::path::Path) -> Result<()> {
 }
 
 pub fn request_show(directory: &std::path::Path) -> Result<()> {
-    request_control(directory, "show.request")
+    use std::io::{BufRead, Write};
+    let endpoint_path = directory.join("daemon.json");
+    if !endpoint_path.try_exists()? {
+        return request_control(directory, "show.request");
+    }
+    let endpoint: Endpoint =
+        serde_json::from_slice(&crate::identity::read_private(&endpoint_path)?)?;
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
+        Duration::from_secs(2),
+    )?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let token = Zeroizing::new(serde_json::to_vec(endpoint.token.as_str())?);
+    stream.write_all(&token)?;
+    stream.write_all(b"\n")?;
+    stream.write_all(&serde_json::to_vec(&WireCommand::Show)?)?;
+    stream.write_all(b"\n")?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut line = Zeroizing::new(String::new());
+    loop {
+        ensure!(
+            reader.read_line(&mut line)? > 0,
+            "Daemon closed before restoring GUI"
+        );
+        if matches!(
+            serde_json::from_str::<WireEvent>(line.trim_end())?,
+            WireEvent::Show
+        ) {
+            return Ok(());
+        }
+        zeroize::Zeroize::zeroize(&mut *line);
+    }
 }
 
 #[cfg(test)]
@@ -1511,6 +1622,28 @@ mod daemon_ui_tests {
         assert!(approval.blocking_recv().unwrap());
     }
 
+    #[test]
+    fn clipboard_ipc_contains_only_settings_and_rejects_content() {
+        let command = WireCommand::from_command(Command::SetClipboardSync {
+            fingerprint: "ab".repeat(32),
+            enabled: true,
+        })
+        .unwrap();
+        let encoded = serde_json::to_vec(&command).unwrap();
+        assert!(matches!(
+            worker_command(serde_json::from_slice(&encoded).unwrap()),
+            Some(Command::SetClipboardSync { enabled: true, .. })
+        ));
+        assert!(
+            serde_json::from_str::<WireCommand>(r#"{"kind":"ClipboardText","data":"secret"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<WireEvent>(r#"{"kind":"ClipboardText","data":"secret"}"#)
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn closing_remote_ui_keeps_daemon_running_and_commands_reach_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -1533,6 +1666,16 @@ mod daemon_ui_tests {
                     break;
                 }
             }
+        })
+        .await
+        .unwrap();
+        let show_directory = directory.path().to_owned();
+        tokio::task::spawn_blocking(move || request_show(&show_directory))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(ui.events.recv().await, Some(Event::Show)) {}
         })
         .await
         .unwrap();
@@ -1903,6 +2046,27 @@ mod tests {
         let (_, result) = tokio::join!(malicious, authorize(b, server, false, None));
         assert!(result.is_err());
     }
+    #[tokio::test]
+    async fn old_protocol_and_unauthorized_clipboard_are_rejected() {
+        for message in [
+            Message::Hello {
+                version: 6,
+                name: "Old peer".into(),
+                pairing: false,
+            },
+            Message::ClipboardText("must never reach clipboard".into()),
+        ] {
+            let (_da, a, _ea) = context("Alice");
+            let (_db, b, _eb) = context("Bob");
+            let (mut client, server) = sockets(&a, &b).await;
+            let send = async {
+                protocol::write(&mut client, &message).await.unwrap();
+            };
+            let (_, result) = tokio::join!(send, authorize(b, server, false, None));
+            assert!(result.is_err());
+        }
+    }
+
     #[test]
     fn cancelled_and_replaced_offers_invalidate_pending_authorization() {
         let now = Instant::now();
@@ -1925,6 +2089,105 @@ mod control_transport_tests {
         session::Signals,
     };
     use input_event::{Event as InputEvent, KeyboardEvent, PointerEvent};
+
+    #[tokio::test]
+    async fn clipboard_text_crosses_mutually_authenticated_tls_without_echo_or_persistence() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (_da, a, _ea) = super::tests::context("Clipboard A");
+                let (_db, b, _eb) = super::tests::context("Clipboard B");
+                for (ctx, other) in [(&a, &b), (&b, &a)] {
+                    ctx.store
+                        .borrow_mut()
+                        .trust(other.identity.fingerprint.clone(), "Trusted".into())
+                        .unwrap();
+                    ctx.store
+                        .borrow_mut()
+                        .set_clipboard_sync(&other.identity.fingerprint, true)
+                        .unwrap();
+                }
+                let (client, server) = super::tests::sockets(&a, &b).await;
+                let (client, server) = tokio::join!(
+                    authorize(a.clone(), client, true, None),
+                    authorize(b.clone(), server, false, None)
+                );
+                let (client, client_fp) = client.unwrap().unwrap();
+                let (server, server_fp) = server.unwrap().unwrap();
+                let mut hubs = Vec::new();
+                let mut states = Vec::new();
+                let mut channels = Vec::new();
+                let mut captures = Vec::new();
+                for (ctx, stream, fingerprint, initiator) in [
+                    (&a, client, client_fp, true),
+                    (&b, server, server_fp, false),
+                ] {
+                    let (clipboard, state) = crate::clipboard::Service::test();
+                    state.lock().unwrap().text = "existing local text".into();
+                    states.push(state);
+                    let (commands, receiver) = mpsc::channel(32);
+                    let (status, _statuses) = mpsc::channel(64);
+                    let (feedback, _feedbacks) = mpsc::channel(64);
+                    let (connections, _connections) = mpsc::channel(32);
+                    let (monitors, _monitors) = mpsc::channel(16);
+                    let (trusted_changed, _trusted) = mpsc::channel(16);
+                    let (backend, capture, _trace) = Backend::test();
+                    captures.push(capture);
+                    hubs.push(tokio::task::spawn_local(session::run_hub_inner(
+                        receiver,
+                        HubSignals {
+                            stop: ctx.stop.subscribe(),
+                            stop_request: ctx.stop.clone(),
+                            take_control: ctx.take_control.subscribe(),
+                            store: ctx.store.clone(),
+                            status,
+                            feedback,
+                            connections,
+                            monitors,
+                            trusted_changed,
+                        },
+                        Some(backend),
+                        clipboard,
+                    )));
+                    commands
+                        .send(HubCommand::Attach {
+                            stream: Box::new(stream),
+                            fingerprint,
+                            initiator,
+                        })
+                        .await
+                        .unwrap();
+                    channels.push(commands);
+                }
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while states.iter().any(|state| state.lock().unwrap().reads == 0) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    states[0].lock().unwrap().text = "TLS clipboard marker 🦀".into();
+                    while states[1].lock().unwrap().writes.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    states[1].lock().unwrap().writes,
+                    ["TLS clipboard marker 🦀"]
+                );
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                assert!(states[0].lock().unwrap().writes.is_empty());
+                for commands in channels {
+                    commands.send(HubCommand::Shutdown).await.unwrap();
+                }
+                for hub in hubs {
+                    hub.await.unwrap().unwrap();
+                }
+                for directory in [_da.path(), _db.path()] {
+                    let saved = std::fs::read_to_string(directory.join("peers.json")).unwrap();
+                    assert!(!saved.contains("TLS clipboard marker"));
+                }
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn mutually_authenticated_tls_carries_input_and_disconnect_releases_receiver() {

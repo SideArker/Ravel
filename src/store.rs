@@ -42,6 +42,8 @@ impl HandoffSettings {
 pub struct TrustedPeer {
     pub name: String,
     pub layout: Layout,
+    #[serde(default)]
+    pub clipboard_sync: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +63,7 @@ struct Data {
 pub struct Store {
     path: PathBuf,
     data: Data,
+    clipboard_revision: u64,
 }
 impl Store {
     pub fn load(directory: &Path) -> Result<Self> {
@@ -83,7 +86,11 @@ impl Store {
             validate_name(&peer.name)?;
             peer.layout.validate()?;
         }
-        Ok(Self { path, data })
+        Ok(Self {
+            path,
+            data,
+            clipboard_revision: 0,
+        })
     }
     pub fn peers(&self) -> BTreeMap<String, TrustedPeer> {
         self.data.peers.clone()
@@ -154,9 +161,30 @@ impl Store {
             TrustedPeer {
                 name,
                 layout: Layout::default(),
+                clipboard_sync: false,
             },
         );
         self.save(next)
+    }
+    pub fn clipboard_revision(&self) -> u64 {
+        self.clipboard_revision
+    }
+    pub fn clipboard_sync(&self, fp: &str) -> bool {
+        self.data
+            .peers
+            .get(fp)
+            .is_some_and(|peer| peer.clipboard_sync)
+    }
+    pub fn set_clipboard_sync(&mut self, fp: &str, enabled: bool) -> Result<()> {
+        let mut next = self.data.clone();
+        let peer = next
+            .peers
+            .get_mut(fp)
+            .ok_or_else(|| anyhow::anyhow!("Peer is not trusted"))?;
+        peer.clipboard_sync = enabled;
+        self.save(next)?;
+        self.clipboard_revision = self.clipboard_revision.wrapping_add(1);
+        Ok(())
     }
     pub fn set_peer_name(&mut self, fp: &str, name: String) -> Result<()> {
         validate_name(&name)?;
@@ -174,7 +202,9 @@ impl Store {
     pub fn revoke(&mut self, fp: &str) -> Result<()> {
         let mut next = self.data.clone();
         next.peers.remove(fp);
-        self.save(next)
+        self.save(next)?;
+        self.clipboard_revision = self.clipboard_revision.wrapping_add(1);
+        Ok(())
     }
     pub fn set_layout(&mut self, fp: &str, layout: Layout) -> Result<()> {
         layout.validate()?;
@@ -278,6 +308,42 @@ mod tests {
         let loaded = Store::load(dir.path()).unwrap();
         assert_eq!(loaded.handoff_settings(), settings);
         assert!(loaded.trusted(&fp));
+    }
+
+    #[test]
+    fn clipboard_opt_in_requires_trust_defaults_off_and_is_removed_on_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let mut store = Store::load(dir.path()).unwrap();
+        assert!(store.set_clipboard_sync(&fp, true).is_err());
+        store.trust(fp.clone(), "Peer".into()).unwrap();
+        store.trust(other.clone(), "Other".into()).unwrap();
+        assert!(!store.clipboard_sync(&fp));
+        // Existing v6 trust files have no clipboard setting.
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("peers.json")).unwrap()).unwrap();
+        old["peers"][&fp]
+            .as_object_mut()
+            .unwrap()
+            .remove("clipboard_sync");
+        atomic_private(
+            &dir.path().join("peers.json"),
+            &serde_json::to_vec(&old).unwrap(),
+            true,
+        )
+        .unwrap();
+        let mut store = Store::load(dir.path()).unwrap();
+        assert!(!store.clipboard_sync(&fp));
+        store.set_clipboard_sync(&fp, true).unwrap();
+        assert!(!store.clipboard_sync(&other));
+        let mut store = Store::load(dir.path()).unwrap();
+        assert!(store.clipboard_sync(&fp));
+        store.set_clipboard_sync(&fp, false).unwrap();
+        assert!(!Store::load(dir.path()).unwrap().clipboard_sync(&fp));
+        store.revoke(&fp).unwrap();
+        store.trust(fp.clone(), "Repaired peer".into()).unwrap();
+        assert!(!store.clipboard_sync(&fp));
     }
 
     #[test]

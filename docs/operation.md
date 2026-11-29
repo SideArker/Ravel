@@ -1,12 +1,12 @@
 # Running and pairing Ravel
 
-Ravel currently implements one selected handoff monitor per device and one active control
-connection. **This is a development build, not a certified two-laptop release.**
+Ravel currently implements one selected handoff monitor per device and multiple trusted connections. **This is a development build, not a certified two-laptop release.**
 See [verification](verification.md) for exactly what has been exercised.
 
 ## First connection
 
-1. Run `ravel` on each device on the same trusted LAN. Set a preferred name under
+1. Run `ravel` on each device on the same trusted LAN, then choose **Open Ravel**
+   from the tray (or run `ravel --gui`). Startup itself opens no window. Set a preferred name under
    **Settings → Startup, tray & updates**. The default TCP port is 4243; `--port` changes it.
 2. In **Find device**, select the discovered peer on each machine, or enter
    `192.168.x.y:4243` if discovery is unavailable. Continue to **PIN**.
@@ -42,17 +42,59 @@ device** if it is not connected. With exactly one paired device saved, Ravel
 also tries to reconnect automatically on startup. A PIN is only needed for
 first pairing or after unpairing.
 
-Both devices must run this development build (protocol version 6). Older released builds cannot connect to it. The connection is
+Both devices must run this development build (protocol version 7). Older released builds cannot connect to it. The connection is
 OS-neutral: Linux↔Linux, Windows↔Windows, macOS↔macOS and mixed-OS pairs use the same pairing
 and TLS session, subject to the local backend working on each endpoint. See the
 [compatibility plan](compatibility.md) for desktop coverage and remaining native QA.
+After replacing the executable, run `ravel quit`, then `ravel` on each machine.
+Closing only the GUI does not update an already running daemon.
 
-Plain `ravel` starts the headless daemon if needed, then opens its GUI in a
-separate process. The daemon owns the network service and sharing sessions.
-Closing the GUI exits it and frees its memory; the daemon keeps running. Run
-`ravel` again to reopen the GUI, or use `ravel --daemon` to start only the
-service. Login autostart starts the daemon without opening a window and is described in
-[background operation](background.md).
+Plain `ravel` starts the daemon and tray without a GUI. **Open Ravel** or
+`ravel --gui` opens the separate GUI process or restores its existing window.
+Closing it frees its memory while the daemon keeps running. The gray tray logo
+means no active connections; the normal colored logo means at least one peer is
+connected. The tooltip shows count/status. If tray registration fails, the daemon
+continues running and `--gui` still works. Login autostart also launches the
+daemon with its tray; see [background operation](background.md).
+
+## Text clipboard (optional)
+
+In **Devices**, enable **Sync text clipboard with …** for the trusted peer on
+**both computers**. Each endpoint's setting defaults off and is saved per
+certificate fingerprint. Pairing alone never enables it. Unpairing removes it.
+Only active authenticated sessions whose two endpoints opted in can sync text.
+Stop sharing, disconnect, disable on either side, or unpair to stop transfer.
+Disabling on one side takes effect there immediately and at the other side when
+its consent update arrives; bytes already in flight cannot be recalled.
+
+The daemon reads and writes the standard copy/paste clipboard, without opening
+a window. It polls every 250 ms, sends at most two changes per second, and
+accepts at most two updates per second per peer. Text is limited to 16 KiB of
+UTF-8 (no NUL); images, files, rich formatting and primary/middle-click selection
+are excluded. Oversized text stays local. Enabling or changing the active peer
+set establishes a fresh baseline instead of sending preexisting contents.
+Rapid copies may be coalesced. Received text is not forwarded to other peers;
+recent-content hashes suppress echoes for five seconds, so deliberately copying
+the same text again within that interval may also be suppressed.
+
+Ravel does not log or persist clipboard contents, and content never enters GUI
+IPC. Only the opt-in setting does. Text travels through the existing mutually
+authenticated TLS 1.3 peer session, without a relay or cloud service. There is no
+additional cipher or use of the identity private key as a payload encryption key.
+Device names, fingerprint hints and ports are still public mDNS metadata.
+
+Opt-in includes passwords and other sensitive text you copy while connected.
+A trusted endpoint, applications on it, and its OS clipboard manager can read
+or retain the received text. Ravel requests exclusion from clipboard history
+where supported (and OS cloud clipboard on Windows); OS and third-party tools
+may ignore these hints. These endpoints remain the privacy boundary.
+
+Linux uses Wayland data-control when supported, with X11/Xwayland fallback;
+pure Wayland sessions without data-control cannot provide background clipboard
+access. A missing desktop clipboard reports unavailability without stopping
+input sharing. Windows uses its native clipboard, and macOS uses NSPasteboard
+in the logged-in desktop session. Native platform coverage is tracked in
+[verification](verification.md).
 
 A positive alignment shifts the peer down along a vertical edge, or right along
 a horizontal edge. Values are fractions of the edge length, so 0.25 is 25%.

@@ -64,6 +64,9 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, service_unit(&exe)?)?;
         let names: Vec<&str> = [
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+            "XAUTHORITY",
             "WAYLAND_DISPLAY",
             "DISPLAY",
             "XDG_CURRENT_DESKTOP",

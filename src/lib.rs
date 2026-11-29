@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 pub mod autostart;
+mod clipboard;
 pub mod discovery;
 pub mod geometry;
 pub mod gui;
@@ -12,4 +13,5 @@ pub mod runtime;
 pub mod session;
 pub mod store;
 pub mod tls;
+pub mod tray;
 pub mod updates;

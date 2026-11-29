@@ -80,7 +80,7 @@ fn run() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Ravel — LAN mouse & keyboard sharing\n\nCommands: status, stop, quit, uninstall, autostart enable|disable|status\n\nOptions: --version --uninstall --name NAME --port PORT --state-dir PATH --stop --kill-all --probe-backend --smoke-gui --foreground --daemon\nSee README.md and docs/operation.md for pairing, backends and stop bindings."
+                    "Ravel — LAN mouse & keyboard sharing\n\nCommands: status, stop, quit, uninstall, autostart enable|disable|status\n\nOptions: --version --uninstall --name NAME --port PORT --state-dir PATH --stop --kill-all --probe-backend --smoke-gui --foreground --daemon --gui\nSee README.md and docs/operation.md for pairing, backends and stop bindings."
                 );
                 return Ok(());
             }
@@ -168,16 +168,14 @@ fn run() -> Result<()> {
         .or(name)
         .unwrap_or_else(default_device_name);
     if !smoke && !foreground && !daemon && !gui {
-        return start_or_show_daemon(&directory, &name, port);
+        return start_daemon(&directory, &name, port);
     }
     if daemon {
         let worker = Worker::start(directory.clone(), name, port, None)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        return runtime.block_on(runtime::serve(worker, directory));
+        return ravel::tray::run(worker, directory);
     }
     if gui {
+        start_daemon(&directory, &name, port)?;
         let worker = match Worker::connect(directory.clone()) {
             Ok(worker) => worker,
             Err(_) if runtime::request_show(&directory).is_ok() => return Ok(()),
@@ -217,7 +215,7 @@ fn run_gui(worker: Worker, name: String, smoke: bool) -> Result<()> {
     .map_err(|e| anyhow::anyhow!("Cannot launch GUI: {e}"))
 }
 
-fn start_or_show_daemon(directory: &Path, name: &str, port: u16) -> Result<()> {
+fn start_daemon(directory: &Path, name: &str, port: u16) -> Result<()> {
     let start_daemon = match identity::lock_directory(directory) {
         Ok(lock) => {
             drop(lock);
@@ -274,40 +272,7 @@ fn start_or_show_daemon(directory: &Path, name: &str, port: u16) -> Result<()> {
         endpoint.is_file(),
         "Ravel daemon did not start; see daemon.log"
     );
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg("--gui")
-        .arg("--state-dir")
-        .arg(directory)
-        .arg("--name")
-        .arg(name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0000_0008);
-    }
-    command.stderr(Stdio::from(
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("daemon.log"))?,
-    ));
-    command.spawn()?;
+
     Ok(())
 }
 

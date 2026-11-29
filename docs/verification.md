@@ -1,6 +1,78 @@
 # Implementation evidence and release gates
 
-## 2026-11-29 headless daemon and on-demand GUI
+## 2026-11-29 daemon tray and opt-in text clipboard (protocol 7)
+
+Implementation covers normal launch, the `--daemon` autostart entrypoint,
+GUI open/restore through authenticated loopback IPC, daemon-owned tray menus,
+connection count/gray-color status, per-fingerprint opt-in, native daemon
+clipboard ownership, and bounded text messages on the existing TLS session.
+Both endpoints must opt in. The GUI never receives clipboard content.
+
+Only the Linux toolchain and desktop were available for this run. Windows and
+macOS builds and execution were not performed here; their native CI and physical
+acceptance gates remain open.
+
+The handoff's autostart flags already used `--daemon` on all three platforms;
+those flags are retained. Linux additionally imports available session D-Bus,
+runtime-directory and Xauthority environment variables. The production session
+path is a multi-peer hub; clipboard handling is integrated there, rather than
+only in the older single-session loop.
+
+| Area | Evidence gathered | Acceptance still open |
+| --- | --- | --- |
+| Startup, tray and GUI lifecycle | `tests/linux-tray.py` passed against both debug and release binaries on live Hyprland with temporary state. Normal launch and direct `--daemon` mapped no window and registered a gray StatusNotifier icon. Open reused one GUI; closing it kept the daemon alive. Start/stop, hide/restore through authenticated IPC, and tray quit passed. Deliberately missing session D-Bus left the daemon usable through explicit `--gui`. | Actual login/autostart execution; native Windows and macOS tray and GUI lifecycle. The user's installed daemon and autostart configuration were not changed. |
+| Connection indication | The opt-in native tray test passed 0 → 2 → 0 connection states and verified actual D-Bus pixmap RGB and tooltip changes. Ordinary tests cover menu routing and status. The server derives tray state directly from worker connection events, independent of GUI clients. | The native color test uses synthetic connection state, not physical peer connections. Physical connect/disconnect while GUI is open and closed remains to check. |
+| Clipboard authorization and transport | Tests cover old-config default-off, trusted-only per-peer settings, persistence/revocation, local and remote refusal, exclusion of an active trusted peer without local opt-in, payload/UTF-8/JSON-escape limits, rate limiting, echo, stale policy/session invalidation, and disconnect. A real mutually authenticated TLS socket test transfers text between two production hubs using fake clipboard/input adapters, proves no echo, and checks no marker appears in persisted state. IPC rejects clipboard-content message variants. | Physical two-computer LAN clipboard transfer, simultaneous multiple enabled peers, reconnect under real network loss, native Windows/macOS clipboard behavior. |
+| Native clipboard API | The separately enabled native text test passed on this Wayland session: local observation, applying received text and echo suppression. It restored the original text clipboard. Native API review used Arboard 3.7.0 sources: Windows clipboard, macOS NSPasteboard, Wayland data-control/X11. | Native X11-only and GNOME/KDE fallback coverage; Windows/macOS desktop sessions. Pure Wayland without data-control or Xwayland is unsupported by this clipboard backend. |
+| Privacy boundaries | Protocol 7 rejects old hello versions and unauthorized clipboard frames before session handling. Only bounded text uses existing TLS 1.3; no custom cipher was added. Runtime logging was inspected: clipboard messages are not formatted or logged, and Store has only a boolean setting. Native history exclusion is requested where supported, plus Windows cloud exclusion. | OS and third-party clipboard managers can retain content despite hints; endpoint compromise is outside TLS protection. No packet-capture or external security audit is claimed. |
+
+The ordinary suite currently passes **89 tests**, with **5 opt-in tests ignored**
+(LAN discovery, isolated X11, GitHub network, native clipboard, native tray).
+The two new native tests were run separately and passed. Earlier verification
+runs found Clippy issues, a dropped test capture channel, a missing remote-consent
+transition in a test, and a restore request closing before server delivery;
+these were corrected before the passing checks. An existing selected-monitor
+test also assumed Enter arrived before a heartbeat; it now skips Ping, like the
+neighboring session tests, while retaining its entry-coordinate assertion.
+GUI restore now waits for an authenticated Show acknowledgement. No unresolved test failure is being accepted.
+
+Linux gate results:
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
+- `cargo test --workspace --locked`: passed, 89 tests; 5 opt-in tests skipped.
+- `cargo build --release --locked`: passed.
+- `git diff --check` and `sh tests/install.sh`: passed.
+
+The new native clipboard and tray tests were also explicitly enabled and passed;
+they remain ignored in ordinary headless CI runs.
+
+Repeat local native checks with a live graphical session and a running
+StatusNotifier host (the Python check specifically requires Hyprland):
+
+```sh
+python3 tests/linux-tray.py /absolute/path/to/ravel
+cargo test --locked native_tray_tracks_connection_state -- --ignored --exact tray::tests::native_tray_tracks_connection_state
+RAVEL_TEST_CLIPBOARD=1 cargo test --locked native_text_clipboard_roundtrip -- --ignored --exact clipboard::tests::native_text_clipboard_roundtrip
+```
+
+The clipboard test temporarily replaces the real text clipboard and restores it;
+on Wayland it requires `wl-copy` to keep the restored text available after exit.
+Run it with ordinary text present, not image/file or sensitive clipboard content.
+For physical acceptance on each OS, start without a window, open/close GUI from
+the tray, connect/disconnect peers with and without the GUI, then enable clipboard
+on both endpoints for one selected trusted pair. Copy text both ways; check
+opt-out on each side, oversized text, disconnect/reconnect, no echo, and no
+forwarding to an unselected peer. Finally check actual login startup.
+
+Native event-loop design follows [tray-icon 0.26.1 platform requirements](https://docs.rs/tray-icon/0.26.1/tray_icon/):
+Linux KSNI has its own worker; Windows uses a windowless winit loop; macOS uses
+that loop on the main thread with accessory activation policy. Clipboard ownership
+follows [Arboard's platform behavior](https://docs.rs/arboard/3.7.0/arboard/struct.Clipboard.html)
+and [Wayland support requirements](https://docs.rs/crate/arboard/3.7.0).
+No eframe event loop is used by the daemon.
+
+## Historical baseline: 2026-11-29 headless daemon and on-demand GUI
 
 Normal `ravel` startup launches a detached `--daemon` process when needed, then
 starts a separate `--gui` client. The daemon owns the listener, discovery,

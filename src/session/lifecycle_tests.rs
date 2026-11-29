@@ -503,8 +503,12 @@ async fn only_the_selected_monitor_edge_enters_the_peer() {
                 .await
                 .unwrap();
             session.push_through().await;
-            let Message::Enter(point) = protocol::read(&mut session.peer).await.unwrap() else {
-                panic!("Expected entry from selected monitor");
+            let point = loop {
+                match protocol::read(&mut session.peer).await.unwrap() {
+                    Message::Enter(point) => break point,
+                    Message::Ping => {}
+                    _ => panic!("Expected entry from selected monitor"),
+                }
             };
             assert!((point[1] - 400. / 799.).abs() < 1e-8);
             session.stop.send_modify(|epoch| *epoch += 1);
@@ -1019,4 +1023,271 @@ async fn single_peer_send_only_transfers_motion_and_rejects_remote_control() {
 #[tokio::test]
 async fn single_peer_receive_only_does_not_capture_and_accepts_remote_motion() {
     check_single_peer_transfer(TransferMode::ReceiveOnly).await;
+}
+
+#[tokio::test]
+async fn clipboard_hub_requires_mutual_opt_in_and_stops_on_disable_and_disconnect() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let directory = tempfile::tempdir().unwrap();
+            let fp = "cd".repeat(32);
+            let mut store = Store::load(directory.path()).unwrap();
+            store.trust(fp.clone(), "Clipboard peer".into()).unwrap();
+            let other_fp = "ef".repeat(32);
+            store
+                .trust(other_fp.clone(), "Unselected peer".into())
+                .unwrap();
+            store
+                .set_layout(
+                    &other_fp,
+                    Layout {
+                        side: Side::Left,
+                        ..Layout::default()
+                    },
+                )
+                .unwrap();
+            let store = Rc::new(RefCell::new(store));
+            let (stop, stop_rx) = watch::channel(0);
+            let (_take, take_control) = watch::channel(0);
+            let (status, _statuses) = mpsc::channel(64);
+            let (feedback, _feedbacks) = mpsc::channel(64);
+            let (connections, mut connection_events) = mpsc::channel(32);
+            let (monitors, _monitors) = mpsc::channel(16);
+            let (trusted_changed, _trusted) = mpsc::channel(16);
+            let (commands, command_rx) = mpsc::channel(32);
+            let (backend, _capture, _trace) = Backend::test();
+            let (clipboard, state) = crate::clipboard::Service::test();
+            state.lock().unwrap().text = "preexisting private copy".into();
+            let hub = tokio::task::spawn_local(run_hub_inner(
+                command_rx,
+                HubSignals {
+                    stop: stop_rx,
+                    stop_request: stop,
+                    take_control,
+                    store: store.clone(),
+                    status,
+                    feedback,
+                    connections,
+                    monitors,
+                    trusted_changed,
+                },
+                Some(backend),
+                clipboard,
+            ));
+            let (local, mut remote) = tokio::io::duplex(262144);
+            commands
+                .send(HubCommand::Attach {
+                    stream: Box::new(local),
+                    fingerprint: fp.clone(),
+                    initiator: true,
+                })
+                .await
+                .unwrap();
+            let Message::Ready {
+                display,
+                desktop,
+                layout,
+            } = protocol::read(&mut remote).await.unwrap()
+            else {
+                panic!("Expected Ready");
+            };
+            protocol::write(
+                &mut remote,
+                &Message::Ready {
+                    display,
+                    desktop,
+                    layout,
+                },
+            )
+            .await
+            .unwrap();
+            while connection_events.recv().await.unwrap().is_empty() {}
+            let (other_local, mut other_remote) = tokio::io::duplex(65536);
+            commands
+                .send(HubCommand::Attach {
+                    stream: Box::new(other_local),
+                    fingerprint: other_fp,
+                    initiator: true,
+                })
+                .await
+                .unwrap();
+            let Message::Ready {
+                display,
+                desktop,
+                layout,
+            } = protocol::read(&mut other_remote).await.unwrap()
+            else {
+                panic!("Expected Ready");
+            };
+            protocol::write(
+                &mut other_remote,
+                &Message::Ready {
+                    display,
+                    desktop,
+                    layout,
+                },
+            )
+            .await
+            .unwrap();
+            while connection_events.recv().await.unwrap().len() != 2 {}
+            protocol::write(&mut other_remote, &Message::ClipboardEnabled(true))
+                .await
+                .unwrap();
+            protocol::write(
+                &mut other_remote,
+                &Message::ClipboardText("unselected peer text".into()),
+            )
+            .await
+            .unwrap();
+            protocol::write(&mut remote, &Message::ClipboardEnabled(true))
+                .await
+                .unwrap();
+            protocol::write(&mut remote, &Message::ClipboardText("refused".into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                state.lock().unwrap().reads,
+                0,
+                "default-off must not read clipboard"
+            );
+            assert!(state.lock().unwrap().writes.is_empty());
+
+            protocol::write(&mut remote, &Message::ClipboardEnabled(false))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            store.borrow_mut().set_clipboard_sync(&fp, true).unwrap();
+            commands.send(HubCommand::RefreshClipboard).await.unwrap();
+            loop {
+                if matches!(
+                    protocol::read(&mut remote).await.unwrap(),
+                    Message::ClipboardEnabled(true)
+                ) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                state.lock().unwrap().reads,
+                0,
+                "remote opt-out must prevent clipboard reads"
+            );
+            protocol::write(
+                &mut remote,
+                &Message::ClipboardText("remote opted out".into()),
+            )
+            .await
+            .unwrap();
+            protocol::write(&mut remote, &Message::ClipboardEnabled(true))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while state.lock().unwrap().reads == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            state.lock().unwrap().text = "new local copy 🦀".into();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match protocol::read(&mut remote).await.unwrap() {
+                        Message::ClipboardText(text) => {
+                            assert_eq!(text, "new local copy 🦀");
+                            break;
+                        }
+                        Message::Ping => {}
+                        _ => panic!("Unexpected frame"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), async {
+                    loop {
+                        if matches!(
+                            protocol::read(&mut other_remote).await.unwrap(),
+                            Message::ClipboardText(_)
+                        ) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .is_err(),
+                "Text reached an unselected trusted peer"
+            );
+            protocol::write(&mut remote, &Message::ClipboardText("remote copy".into()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while state.lock().unwrap().writes.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(state.lock().unwrap().text, "remote copy");
+            // Two immediately consecutive inbound copies cannot both overwrite the OS clipboard.
+            protocol::write(&mut remote, &Message::ClipboardText("rate limited".into()))
+                .await
+                .unwrap();
+            let until = tokio::time::Instant::now() + Duration::from_millis(700);
+            while let Ok(Ok(message)) =
+                tokio::time::timeout_at(until, protocol::read(&mut remote)).await
+            {
+                assert!(
+                    !matches!(message, Message::ClipboardText(_)),
+                    "received text echoed back"
+                );
+            }
+            assert_eq!(state.lock().unwrap().writes, ["remote copy"]);
+
+            store.borrow_mut().set_clipboard_sync(&fp, false).unwrap();
+            commands.send(HubCommand::RefreshClipboard).await.unwrap();
+            loop {
+                if matches!(
+                    protocol::read(&mut remote).await.unwrap(),
+                    Message::ClipboardEnabled(false)
+                ) {
+                    break;
+                }
+            }
+            protocol::write(&mut remote, &Message::ClipboardText("disabled".into()))
+                .await
+                .unwrap();
+            state.lock().unwrap().text = "must stay local".into();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(state.lock().unwrap().writes, ["remote copy"]);
+            commands
+                .send(HubCommand::Disconnect(fp.clone()))
+                .await
+                .unwrap();
+            while connection_events
+                .recv()
+                .await
+                .unwrap()
+                .iter()
+                .any(|peer| peer.fingerprint == fp)
+            {}
+            let reads = state.lock().unwrap().reads;
+            state.lock().unwrap().text = "disconnected".into();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(state.lock().unwrap().reads, reads);
+            commands.send(HubCommand::Shutdown).await.unwrap();
+            hub.await.unwrap().unwrap();
+            let saved = std::fs::read_to_string(directory.path().join("peers.json")).unwrap();
+            for content in [
+                "preexisting private copy",
+                "new local copy",
+                "remote copy",
+                "disabled",
+                "must stay local",
+            ] {
+                assert!(!saved.contains(content));
+            }
+        })
+        .await;
 }

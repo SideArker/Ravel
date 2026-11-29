@@ -17,146 +17,17 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
-use tray_icon::{
-    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
-};
 use zeroize::{Zeroize, Zeroizing};
 
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
-const TRAY_OPEN_ID: &str = "ravel.open";
-const TRAY_HIDE_ID: &str = "ravel.hide";
-const TRAY_QUIT_ID: &str = "ravel.quit";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrayAction {
-    Show,
-    HideTray,
-    Quit,
-}
-
-fn tray_menu_action(id: &MenuId) -> Option<TrayAction> {
-    match id.as_ref() {
-        TRAY_OPEN_ID => Some(TrayAction::Show),
-        TRAY_HIDE_ID => Some(TrayAction::HideTray),
-        TRAY_QUIT_ID => Some(TrayAction::Quit),
-        _ => None,
-    }
-}
-
-fn wake_tray_ui(ctx: &egui::Context, #[cfg(windows)] hwnd: Option<usize>) {
-    ctx.request_repaint();
-    #[cfg(windows)]
-    if let Some(hwnd) = hwnd {
-        use windows::Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
-            UI::WindowsAndMessaging::{PostMessageW, WM_PAINT},
-        };
-        // Windows does not deliver a requested redraw to a hidden window.
-        // Post a paint message so eframe runs update and handles the tray action.
-        let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_PAINT, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-fn logo_rgba(size: u32) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
-    let s = size as f32;
-    for y in 0..size {
-        for x in 0..size {
-            let u = (x as f32 + 0.5) / s * 2.0 - 1.0;
-            let v = (y as f32 + 0.5) / s * 2.0 - 1.0;
-
-            // Rounded squircle mask
-            let qx = u.abs() - 0.58;
-            let qy = v.abs() - 0.58;
-            let dist_bg = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - 0.34;
-            if dist_bg > 0.03 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let bg_alpha = ((0.03 - dist_bg) / 0.06).clamp(0.0, 1.0);
-
-            // Two interwoven figure-8 / reef-knot loops (Thread A & Thread B)
-            let mut d_a = f32::MAX;
-            let mut d_b = f32::MAX;
-            let steps = 48;
-            for i in 0..=steps {
-                let t = (i as f32 / steps as f32) * std::f32::consts::TAU;
-                // Lemniscate-like woven knot tilted at +35 deg and -35 deg
-                let denom = 1.0 + t.sin().powi(2) * 0.65;
-                let lx = 0.62 * t.cos() / denom;
-                let ly = 0.48 * t.sin() * t.cos() / denom;
-
-                let (c1, s1) = (0.82_f32, 0.57_f32);
-                let ax = lx * c1 - ly * s1 - 0.03;
-                let ay = lx * s1 + ly * c1;
-                d_a = d_a.min((u - ax).hypot(v - ay));
-
-                let bx = lx * c1 + ly * s1 + 0.03;
-                let by = -lx * s1 + ly * c1;
-                d_b = d_b.min((u - bx).hypot(v - by));
-            }
-
-            let thickness = 0.135;
-            let edge = 2.2 / s;
-            let a_cov = ((thickness - d_a) / edge).clamp(0.0, 1.0);
-            let b_cov = ((thickness - d_b) / edge).clamp(0.0, 1.0);
-
-            let mut r = 24.0 + (1.0 - v) * 8.0;
-            let mut g = 27.0 + (1.0 - v) * 10.0;
-            let mut b = 42.0 + (1.0 - v) * 14.0;
-
-            let color_a = [94.0 + (u + 1.0) * 10.0, 225.0 - (v + 1.0) * 40.0, 245.0];
-            let color_b = [255.0, 138.0 - (v + 1.0) * 20.0, 120.0 + (u + 1.0) * 45.0];
-
-            // Interleave over/under based on quadrant so threads visibly weave
-            let a_on_top = u * v >= 0.0;
-            if a_on_top {
-                if b_cov > 0.0 {
-                    r = r * (1.0 - b_cov) + color_b[0] * b_cov;
-                    g = g * (1.0 - b_cov) + color_b[1] * b_cov;
-                    b = b * (1.0 - b_cov) + color_b[2] * b_cov;
-                }
-                if a_cov > 0.0 {
-                    r = r * (1.0 - a_cov) + color_a[0] * a_cov;
-                    g = g * (1.0 - a_cov) + color_a[1] * a_cov;
-                    b = b * (1.0 - a_cov) + color_a[2] * a_cov;
-                }
-            } else {
-                if a_cov > 0.0 {
-                    r = r * (1.0 - a_cov) + color_a[0] * a_cov;
-                    g = g * (1.0 - a_cov) + color_a[1] * a_cov;
-                    b = b * (1.0 - a_cov) + color_a[2] * a_cov;
-                }
-                if b_cov > 0.0 {
-                    r = r * (1.0 - b_cov) + color_b[0] * b_cov;
-                    g = g * (1.0 - b_cov) + color_b[1] * b_cov;
-                    b = b * (1.0 - b_cov) + color_b[2] * b_cov;
-                }
-            }
-
-            rgba.push(r.clamp(0.0, 255.0) as u8);
-            rgba.push(g.clamp(0.0, 255.0) as u8);
-            rgba.push(b.clamp(0.0, 255.0) as u8);
-            rgba.push((bg_alpha * 255.0) as u8);
-        }
-    }
-    rgba
-}
-
 pub fn window_icon() -> Arc<egui::IconData> {
     let size = 64;
     Arc::new(egui::IconData {
-        rgba: logo_rgba(size),
+        rgba: crate::tray::logo_rgba(size),
         width: size,
         height: size,
     })
-}
-
-fn tray_icon() -> anyhow::Result<Icon> {
-    let size = 32;
-    Ok(Icon::from_rgba(logo_rgba(size), size, size)?)
 }
 
 /// Tokenize numbers and command letters from an SVG `<path d="...">` attribute.
@@ -566,18 +437,11 @@ pub struct App {
     exit_at: Option<Instant>,
     exited: bool,
     quitting: bool,
-    tray: Option<TrayIcon>,
-    tray_failed: bool,
-    tray_sender: mpsc::Sender<TrayAction>,
-    tray_events: Receiver<TrayAction>,
-    #[cfg(windows)]
-    tray_hwnd: Option<usize>,
     #[cfg(target_os = "linux")]
     close_icon: Option<Option<egui::TextureHandle>>,
 }
 impl App {
     pub fn new(worker: Worker, name: String, smoke: bool) -> Self {
-        let (tray_sender, tray_events) = mpsc::channel();
         if !smoke {
             let _ = worker.command(Command::Probe);
         }
@@ -622,96 +486,8 @@ impl App {
             exit_at: smoke.then(|| Instant::now() + Duration::from_secs(3)),
             exited: false,
             quitting: false,
-            tray: None,
-            tray_failed: false,
-            tray_sender,
-            tray_events,
-            #[cfg(windows)]
-            tray_hwnd: None,
             #[cfg(target_os = "linux")]
             close_icon: None,
-        }
-    }
-    fn ensure_tray(&mut self, ctx: &egui::Context) {
-        if self.hide_tray {
-            self.tray = None;
-            return;
-        }
-        if self.tray.is_some() || self.tray_failed {
-            return;
-        }
-        // The library accepts these global handlers only once. Register them before
-        // creating the icon, and use IDs that survive tray/menu recreation.
-        {
-            let sender = self.tray_sender.clone();
-            let repaint = ctx.clone();
-            #[cfg(windows)]
-            let hwnd = self.tray_hwnd;
-            TrayIconEvent::set_event_handler(Some(move |event| {
-                if matches!(
-                    event,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                ) {
-                    let _ = sender.send(TrayAction::Show);
-                    wake_tray_ui(
-                        &repaint,
-                        #[cfg(windows)]
-                        hwnd,
-                    );
-                }
-            }));
-            let sender = self.tray_sender.clone();
-            let repaint = ctx.clone();
-            #[cfg(windows)]
-            let hwnd = self.tray_hwnd;
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                if let Some(action) = tray_menu_action(&event.id) {
-                    let _ = sender.send(action);
-                    wake_tray_ui(
-                        &repaint,
-                        #[cfg(windows)]
-                        hwnd,
-                    );
-                }
-            }));
-        }
-        let build = || -> anyhow::Result<TrayIcon> {
-            let menu = Menu::new();
-            menu.append(&MenuItem::with_id(TRAY_OPEN_ID, "Open Ravel", true, None))?;
-            menu.append(&MenuItem::with_id(
-                TRAY_HIDE_ID,
-                "Hide tray icon",
-                true,
-                None,
-            ))?;
-            menu.append(&MenuItem::with_id(
-                TRAY_QUIT_ID,
-                "Stop sharing and close window",
-                true,
-                None,
-            ))?;
-            Ok(TrayIconBuilder::new()
-                .with_icon(tray_icon()?)
-                .with_tooltip("Ravel")
-                .with_menu(Box::new(menu))
-                .with_menu_on_left_click(false)
-                .build()?)
-        };
-        match build() {
-            Ok(icon) => {
-                self.tray = Some(icon);
-            }
-            Err(error) => {
-                self.tray_failed = true;
-                self.status = format!("System tray unavailable: {error:#}");
-            }
         }
     }
     fn show_window(ctx: &egui::Context) {
@@ -809,9 +585,6 @@ impl App {
                     autostart_prompted,
                 } => {
                     self.hide_tray = hide_tray;
-                    if hide_tray {
-                        self.tray = None;
-                    }
                     self.autostart_enabled = crate::updates::is_autostart_enabled();
                     if !autostart_prompted && !self.autostart_enabled && self.exit_at.is_none() {
                         self.show_autostart_prompt = true;
@@ -1111,6 +884,12 @@ impl App {
             let conn = self.connections.get(&fp).cloned();
             let is_connecting = conn.is_none() && self.connecting.contains(&fp);
             let is_selected = self.selected.as_deref() == Some(&fp);
+            let mut clipboard_sync = peer.clipboard_sync;
+            if ui.checkbox(&mut clipboard_sync, format!("Sync text clipboard with {}", peer.name))
+                .on_hover_text("Requires opt-in on both devices. Text copied while connected can include passwords. No images, files or Ravel history.")
+                .changed() {
+                self.command(Command::SetClipboardSync { fingerprint: fp.clone(), enabled: clipboard_sync });
+            }
 
             ui.horizontal(|ui| {
                 let name_color = if conn.is_some() {
@@ -1703,17 +1482,12 @@ impl App {
                     }
                     ui.separator();
                     let tray_label = if self.hide_tray {
-                        "Show tray icon"
+                        "Show daemon tray icon"
                     } else {
-                        "Hide tray icon"
+                        "Hide daemon tray icon"
                     };
                     if ui.small_button(tray_label).clicked() {
                         self.hide_tray = !self.hide_tray;
-                        if self.hide_tray {
-                            self.tray = None;
-                        } else {
-                            self.tray_failed = false;
-                        }
                         self.command(Command::SetHideTray(self.hide_tray));
                     }
                 });
@@ -1722,39 +1496,11 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        #[cfg(windows)]
-        if self.tray_hwnd.is_none() {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            self.tray_hwnd = frame.window_handle().ok().and_then(|handle| {
-                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    Some(win32.hwnd.get() as usize)
-                } else {
-                    None
-                }
-            });
-        }
-        #[cfg(not(windows))]
         let _ = frame;
         if !self.repaint_registered {
             let repaint = ctx.clone();
             self.worker.set_repaint(move || repaint.request_repaint());
             self.repaint_registered = true;
-        }
-        self.ensure_tray(ctx);
-        while let Ok(action) = self.tray_events.try_recv() {
-            match action {
-                TrayAction::Show => {
-                    Self::show_window(ctx);
-                }
-                TrayAction::HideTray => {
-                    self.hide_tray = true;
-                    self.tray = None;
-                    self.command(Command::SetHideTray(true));
-                    self.status =
-                        "Tray icon hidden — open Ravel from your system app launcher".into();
-                }
-                TrayAction::Quit => self.quit(ctx),
-            }
         }
         self.update_events(ctx);
         if let Some(task) = &self.autostart_task
@@ -2266,19 +2012,6 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tray_menu_ids_route_to_actions_after_recreation() {
-        for _ in 0..2 {
-            let open = MenuItem::with_id(TRAY_OPEN_ID, "Open Ravel", true, None);
-            let hide = MenuItem::with_id(TRAY_HIDE_ID, "Hide tray icon", true, None);
-            let quit = MenuItem::with_id(TRAY_QUIT_ID, "Quit Ravel", true, None);
-            assert_eq!(tray_menu_action(open.id()), Some(TrayAction::Show));
-            assert_eq!(tray_menu_action(hide.id()), Some(TrayAction::HideTray));
-            assert_eq!(tray_menu_action(quit.id()), Some(TrayAction::Quit));
-        }
-        assert_eq!(tray_menu_action(&MenuId::new("other")), None);
-    }
-
     fn local() -> Rect {
         Rect::from_center_size(Pos2::new(200., 100.), egui::vec2(100., 60.))
     }
@@ -2324,7 +2057,7 @@ mod tests {
 
     #[test]
     fn logo_has_transparent_corners_and_opaque_center() {
-        let rgba = logo_rgba(32);
+        let rgba = crate::tray::logo_rgba(32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert_eq!(rgba[3], 0);
         let mid = (16 * 32 + 16) * 4;

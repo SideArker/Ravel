@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use input_event::{Event, KeyboardEvent, PointerEvent};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
     time::{Duration, Instant},
@@ -41,6 +41,7 @@ pub enum HubCommand {
         layout: Layout,
     },
     Probe,
+    RefreshClipboard,
     Shutdown,
 }
 
@@ -452,6 +453,10 @@ struct HubGate {
 
 struct PeerSession {
     session_id: u64,
+    remote_clipboard: Rc<Cell<bool>>,
+    advertised_clipboard: bool,
+    clipboard_received: Option<Instant>,
+    clipboard_outgoing: mpsc::Sender<(u64, u64, zeroize::Zeroizing<String>)>,
     remote_monitor: Display,
     remote_desktop: Display,
     layout: Layout,
@@ -473,7 +478,7 @@ struct ReadyPeer {
 }
 
 pub async fn run_hub(commands: mpsc::Receiver<HubCommand>, signals: HubSignals) -> Result<()> {
-    run_hub_inner(commands, signals, None).await
+    run_hub_inner(commands, signals, None, crate::clipboard::Service::new()).await
 }
 
 #[cfg(test)]
@@ -482,7 +487,13 @@ pub(crate) async fn run_hub_with_backend(
     signals: HubSignals,
     backend: Backend,
 ) -> Result<()> {
-    run_hub_inner(commands, signals, Some(backend)).await
+    run_hub_inner(
+        commands,
+        signals,
+        Some(backend),
+        crate::clipboard::Service::new(),
+    )
+    .await
 }
 
 async fn next_hub_capture(backend: &mut Option<Backend>) -> Result<(Option<Side>, CaptureEvent)> {
@@ -574,10 +585,13 @@ async fn remove_peer(
     rearm_at: &mut Option<Instant>,
     pending_handshakes: usize,
     signals: &HubSignals,
+    clipboard: &crate::clipboard::Service,
 ) {
     let Some(removed) = peers.remove(fp) else {
         return;
     };
+    clipboard.set_targets(Vec::new(), signals.store.borrow().clipboard_revision());
+    removed.remote_clipboard.set(false);
     if send_stop_msg {
         send_stop(&removed.urgent_stop).await;
     }
@@ -627,6 +641,7 @@ async fn remove_peer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stop_all_peers(
     peers: &mut BTreeMap<String, PeerSession>,
     backend: &mut Option<Backend>,
@@ -635,8 +650,13 @@ async fn stop_all_peers(
     handoff: &mut Option<HubGate>,
     rearm_at: &mut Option<Instant>,
     signals: &HubSignals,
+    clipboard: &crate::clipboard::Service,
 ) {
+    clipboard.set_targets(Vec::new(), signals.store.borrow().clipboard_revision());
     let taken = std::mem::take(peers);
+    for peer in taken.values() {
+        peer.remote_clipboard.set(false);
+    }
     for (_, peer) in taken {
         send_stop(&peer.urgent_stop).await;
     }
@@ -651,10 +671,11 @@ async fn stop_all_peers(
     let _ = signals.feedback.try_send(Feedback::Disconnected);
 }
 
-async fn run_hub_inner(
+pub(crate) async fn run_hub_inner(
     mut commands: mpsc::Receiver<HubCommand>,
     mut signals: HubSignals,
     initial_backend: Option<Backend>,
+    mut clipboard: crate::clipboard::Service,
 ) -> Result<()> {
     let mut backend: Option<Backend> = initial_backend;
     let mut peers: BTreeMap<String, PeerSession> = BTreeMap::new();
@@ -670,7 +691,27 @@ async fn run_hub_inner(
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     let mut stop_epoch = *signals.stop.borrow_and_update();
 
+    let clipboard_epoch = Rc::new(Cell::new(0));
+
     loop {
+        let revision = signals.store.borrow().clipboard_revision();
+        let mut targets = Vec::new();
+        for (fp, peer) in &mut peers {
+            let enabled = signals.store.borrow().clipboard_sync(fp);
+            if enabled != peer.advertised_clipboard
+                && peer
+                    .outgoing
+                    .try_send(Message::ClipboardEnabled(enabled))
+                    .is_ok()
+            {
+                peer.advertised_clipboard = enabled;
+            }
+            if enabled && peer.advertised_clipboard && peer.remote_clipboard.get() {
+                targets.push((fp.clone(), peer.session_id));
+            }
+        }
+        clipboard.set_targets(targets, revision);
+        clipboard_epoch.set(clipboard.epoch());
         tokio::select! {
             biased;
             changed = signals.stop.changed() => {
@@ -679,7 +720,7 @@ async fn run_hub_inner(
                 }
                 stop_epoch = *signals.stop.borrow_and_update();
                 handshakes.abort_all();
-                stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals).await;
+                stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals, &clipboard).await;
             },
             _ = signals.take_control.changed() => {
                 match &direction {
@@ -788,8 +829,7 @@ async fn run_hub_inner(
                             &mut handoff,
                             &mut rearm_at,
                             handshakes.len(),
-                            &signals,
-                        ).await;
+                            &signals, &clipboard).await;
                     }
                     HubCommand::UpdateLayout { fingerprint, layout } => {
                         if let Some(peer) = peers.get_mut(&fingerprint) {
@@ -804,6 +844,7 @@ async fn run_hub_inner(
                             }
                         }
                     }
+                    HubCommand::RefreshClipboard => {},
                     HubCommand::Probe => {
                         if let Some(b) = backend.as_ref() {
                             let _ = signals.monitors.try_send((
@@ -863,8 +904,7 @@ async fn run_hub_inner(
                                 &mut handoff,
                                 &mut rearm_at,
                                 handshakes.len() + 1,
-                                &signals,
-                            ).await;
+                                &signals, &clipboard).await;
                         }
                         let (mut reader, mut writer) = tokio::io::split(ready.stream);
                         let (outgoing, mut outgoing_rx) = mpsc::channel(128);
@@ -886,6 +926,13 @@ async fn run_hub_inner(
                                 }
                             }
                         });
+                        let remote_clipboard = Rc::new(Cell::new(false));
+                        let writer_consent = remote_clipboard.clone();
+                        let writer_store = signals.store.clone();
+                        let writer_epoch = clipboard_epoch.clone();
+                        let writer_stop = signals.stop_request.subscribe();
+                        let writer_stop_epoch = *writer_stop.borrow();
+                        let (clipboard_outgoing, mut clipboard_rx) = mpsc::channel::<(u64, u64, zeroize::Zeroizing<String>)>(1);
                         let fp_write = ready.fingerprint.clone();
                         let incoming_err = incoming_tx.clone();
                         let write_session_id = session_id;
@@ -895,6 +942,16 @@ async fn run_hub_inner(
                                     biased;
                                     Some(ack) = stop_rx.recv() => (Message::Stop, Some(ack)),
                                     Some(message) = outgoing_rx.recv() => (message, None),
+                                    Some((epoch, revision, text)) = clipboard_rx.recv() => {
+                                        if writer_epoch.get() != epoch
+                                            || writer_store.borrow().clipboard_revision() != revision
+                                            || !writer_store.borrow().clipboard_sync(&fp_write)
+                                            || !writer_consent.get()
+                                            || *writer_stop.borrow() != writer_stop_epoch {
+                                            continue;
+                                        }
+                                        (Message::ClipboardText(text.to_string()), None)
+                                    }
                                     else => break,
                                 };
                                 let result = match tokio::time::timeout(Duration::from_secs(2), protocol::write(&mut writer, &message)).await {
@@ -923,6 +980,10 @@ async fn run_hub_inner(
                             ready.fingerprint.clone(),
                             PeerSession {
                                 session_id,
+                                remote_clipboard,
+                                advertised_clipboard: false,
+                                clipboard_received: None,
+                                clipboard_outgoing,
                                 remote_monitor: ready.remote_display,
                                 remote_desktop: ready.remote_desktop,
                                 layout: ready.layout,
@@ -970,13 +1031,13 @@ async fn run_hub_inner(
                     continue;
                 }
                 if !signals.store.borrow().trusted(&fp) {
-                    remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                    remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                     continue;
                 }
                 let msg = match msg_res {
                     Ok(m) => m,
                     Err(e) => {
-                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                         let _ = signals.status.try_send(format!("Disconnected: {e}"));
                         continue;
                     }
@@ -1043,16 +1104,31 @@ async fn run_hub_inner(
                                 arm_all(&mut backend, &peers, &signals).await?;
                             }
                         }
+                        Message::ClipboardEnabled(enabled) => {
+                            peers[&fp].remote_clipboard.set(enabled);
+                        }
+                        Message::ClipboardText(text) => {
+                            let peer = peers.get_mut(&fp).unwrap();
+                            let now = Instant::now();
+                            if signals.store.borrow().clipboard_sync(&fp)
+                                && peer.remote_clipboard.get()
+                                && !signals.stop.has_changed().unwrap_or(true)
+                                && peer.clipboard_received.is_none_or(|last| now.duration_since(last) >= crate::clipboard::INTERVAL)
+                            {
+                                peer.clipboard_received = Some(now);
+                                clipboard.apply(text);
+                            }
+                        }
                         Message::Ping => {}
                         Message::Stop => {
-                            remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                            remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                         }
                         _ => bail!("Unexpected message in control session"),
                     }
                     Ok(())
                 }.await;
                 if let Err(e) = step_res {
-                    remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                    remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                     let _ = signals.status.try_send(format!("Session error: {e}"));
                 }
             },
@@ -1061,7 +1137,7 @@ async fn run_hub_inner(
                     Ok(v) => v,
                     Err(e) => {
                         let _ = signals.status.try_send(format!("Input capture error: {e}"));
-                        stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals).await;
+                        stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals, &clipboard).await;
                         continue;
                     }
                 };
@@ -1153,9 +1229,7 @@ async fn run_hub_inner(
                                             &mut handoff,
                                             &mut rearm_at,
                                             handshakes.len(),
-                                            &signals,
-                                        )
-                                        .await;
+                                            &signals, &clipboard).await;
                                     }
                                 }
                             }
@@ -1189,7 +1263,7 @@ async fn run_hub_inner(
                             } else {
                                 point = [point[0].clamp(0., 1.), point[1].clamp(0., 1.)];
                                 if send(&peer.outgoing, Message::Input(Input::Motion { x: point[0], y: point[1] })).is_err() {
-                                    remove_peer(&to_fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                                    remove_peer(&to_fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                                 }
                             }
                         } else if let Some(input) = convert(event) {
@@ -1199,14 +1273,29 @@ async fn run_hub_inner(
                             held.update(input);
                             if held.emergency_stop() {
                                 signals.stop_request.send_modify(|e| *e = e.wrapping_add(1));
-                                stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals).await;
+                                stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals, &clipboard).await;
                                 continue;
                             }
                             if send(&peer.outgoing, Message::Input(input)).is_err() {
-                                remove_peer(&to_fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                                remove_peer(&to_fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                             }
                         }
                     }
+                }
+            },
+            Some(event) = clipboard.events.recv() => {
+                match event {
+                    crate::clipboard::Event::Unavailable => {
+                        let _ = signals.status.try_send("Clipboard unavailable; check desktop clipboard support".into());
+                    }
+                    crate::clipboard::Event::Changed { epoch, text } if clipboard.current(epoch) => {
+                        for (fp, peer) in &peers {
+                            if signals.store.borrow().clipboard_sync(fp) && peer.remote_clipboard.get() {
+                                let _ = peer.clipboard_outgoing.try_send((epoch, signals.store.borrow().clipboard_revision(), text.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             },
             _ = heartbeat.tick() => {
@@ -1217,19 +1306,19 @@ async fn run_hub_inner(
                     && let Err(e) = b.check_geometry()
                 {
                     let _ = signals.status.try_send(e.to_string());
-                    stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals).await;
+                    stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals, &clipboard).await;
                     continue;
                 }
                 let fps: Vec<String> = peers.keys().cloned().collect();
                 for fp in fps {
                     if !signals.store.borrow().trusted(&fp) {
-                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                         continue;
                     }
                     if let Some(peer) = peers.get(&fp)
                         && send(&peer.outgoing, Message::Ping).is_err()
                     {
-                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals).await;
+                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                     }
                 }
             },
@@ -1238,12 +1327,12 @@ async fn run_hub_inner(
                     match b.maintenance() {
                         Ok(true) => {
                             signals.stop_request.send_modify(|e| *e = e.wrapping_add(1));
-                            stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals).await;
+                            stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals, &clipboard).await;
                             continue;
                         }
                         Err(e) => {
                             let _ = signals.status.try_send(format!("Input error: {e}"));
-                            stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals).await;
+                            stop_all_peers(&mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, &signals, &clipboard).await;
                             continue;
                         }
                         Ok(false) => {}
@@ -1274,6 +1363,7 @@ async fn run_hub_inner(
         &mut handoff,
         &mut rearm_at,
         &signals,
+        &clipboard,
     )
     .await;
     Ok(())
