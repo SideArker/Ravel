@@ -1,26 +1,28 @@
 # Running Ravel in the background
 
-Run `ravel` normally. It starts one detached process for the current state
-directory and returns control to the terminal. The same process owns the network
-worker, tray icon and optional GUI. Running `ravel` again opens the existing GUI
-instead of starting another instance. Errors from the detached process go to
-`daemon.log` in the state directory.
+Run `ravel` to start the background daemon if needed and open the GUI. The daemon
+owns the network listener, LAN discovery, pairing state, and active sharing
+sessions. The GUI is a separate process that connects to the daemon over an
+authenticated loopback connection.
 
-On startup Ravel tries to reconnect automatically when exactly one paired device
-is saved. The GUI stays open until a connection is established. Once connected,
-Ravel hides the GUI in the system tray; if that session disconnects, the GUI
-opens again. With no saved device, or with several saved devices, use the GUI to
-choose one. The **Minimize to background** button and the window close button
-also hide the GUI. Click the tray icon, choose **Open Ravel**, or run `ravel`
-again to open it.
+Closing the GUI window exits the GUI process and releases its memory. The daemon
+continues running and keeps trusted devices connected. Run `ravel` again when
+you want to pair or change settings; if its window is already open, Ravel brings
+that window forward. `ravel --status` reports whether the daemon is running.
+Release checks and self-updates run when the GUI opens and hourly while it stays
+open.
 
-The header's **Stop sharing** button or `ravel --stop` stops control without exiting.
-It becomes **Start sharing**, which resumes sharing and connection attempts.
-The **Kill switch** button at the bottom of the window, tray **Quit Ravel and stop sharing**, or
-`ravel --kill-all` sends Stop to active sessions and exits the process. If a
-custom `--state-dir` was used to start Ravel, use it with these commands too.
+Run `ravel --daemon` to start the headless service directly, for example from a
+service manager. `ravel --foreground` remains available for development and
+runs the worker and GUI together in one foreground process.
 
-## Start on login
+The GUI's **Stop sharing** button stops active control while leaving the daemon
+available. Its **Kill switch** button also closes that GUI window. Use
+`ravel --stop` to stop sharing without opening the GUI, or `ravel --kill-all` to
+stop sharing and terminate the daemon. If a custom `--state-dir` was used, use
+it with these commands too.
+
+## Start the daemon on login
 
 Use **Settings → Startup, tray & updates → Enable autostart**, or:
 
@@ -30,24 +32,11 @@ ravel autostart status
 ravel autostart disable
 ```
 
-On Linux this installs `ravel.service` in the systemd user configuration and
-enables it under `graphical-session.target`. It uses the installed `ravel`
-command with `--foreground`, so systemd tracks the actual process. Enabling
-startup does not start a duplicate or stop current sharing. A previous
-`autostart/ravel.desktop` entry is removed after successful migration.
-Inspect startup with `systemctl --user status ravel.service` and
-`journalctl --user -u ravel.service -b`.
+Autostart launches the headless daemon, not the GUI. On Linux this installs a
+`ravel.service` user unit under `graphical-session.target`. On Windows it creates
+a shortcut in the user's Startup folder with `--daemon`. On macOS it creates a
+LaunchAgent with `--daemon`.
 
-The desktop must activate `graphical-session.target` and import its display
-environment into the user manager. This host's Hyprland session already does
-both. A custom session that does neither needs those session integration steps;
-a service launched before the graphical session cannot access its Wayland socket.
-
-On Windows the setting manages a shortcut in the user's Startup folder. On
-macOS it manages a LaunchAgent. Autostart is optional on every platform.
-
-On Linux, reversible window hiding requires X11 or Xwayland and a working tray.
-Ravel uses Xwayland for its GUI when available, even if its input backend uses
-Wayland. In a pure Wayland session without Xwayland, the GUI remains visible;
-the network worker still runs. Start-on-login behavior and tray integration
-need a native check on each target desktop.
+The Linux service starts after the graphical session is available so the input
+backend can access the desktop. Inspect it with `systemctl --user status
+ravel.service` and `journalctl --user -u ravel.service -b`.

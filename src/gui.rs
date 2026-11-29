@@ -566,9 +566,6 @@ pub struct App {
     exit_at: Option<Instant>,
     exited: bool,
     quitting: bool,
-    had_connection: bool,
-    user_interacted: bool,
-    can_hide: bool,
     tray: Option<TrayIcon>,
     tray_failed: bool,
     tray_sender: mpsc::Sender<TrayAction>,
@@ -579,7 +576,7 @@ pub struct App {
     close_icon: Option<Option<egui::TextureHandle>>,
 }
 impl App {
-    pub fn new(worker: Worker, name: String, smoke: bool, can_hide: bool) -> Self {
+    pub fn new(worker: Worker, name: String, smoke: bool) -> Self {
         let (tray_sender, tray_events) = mpsc::channel();
         if !smoke {
             let _ = worker.command(Command::Probe);
@@ -625,9 +622,6 @@ impl App {
             exit_at: smoke.then(|| Instant::now() + Duration::from_secs(3)),
             exited: false,
             quitting: false,
-            had_connection: false,
-            user_interacted: false,
-            can_hide,
             tray: None,
             tray_failed: false,
             tray_sender,
@@ -699,7 +693,7 @@ impl App {
             ))?;
             menu.append(&MenuItem::with_id(
                 TRAY_QUIT_ID,
-                "Quit Ravel and stop sharing",
+                "Stop sharing and close window",
                 true,
                 None,
             ))?;
@@ -725,9 +719,6 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
-    fn hide_window(ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-    }
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         self.worker.stop();
@@ -735,10 +726,32 @@ impl App {
     }
     fn restart_updated(&mut self, ctx: &egui::Context) {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .args(std::env::args_os().skip(1))
-                .spawn();
-            self.quit(ctx);
+            let directory = self.worker.directory.clone();
+            if crate::runtime::request_shutdown(&directory).is_err() {
+                self.status = "Could not restart the updated Ravel daemon".into();
+                return;
+            }
+            let args: Vec<_> = std::env::args_os()
+                .skip(1)
+                .filter(|arg| {
+                    arg != std::ffi::OsStr::new("--gui") && arg != std::ffi::OsStr::new("--daemon")
+                })
+                .collect();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match crate::runtime::is_running(&directory) {
+                        Ok(false) => break,
+                        _ if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        _ => return,
+                    }
+                }
+                let _ = std::process::Command::new(exe).args(args).spawn();
+            });
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
     fn start_update_check() -> UpdateState {
@@ -785,7 +798,6 @@ impl App {
             match event {
                 Event::HandoffSettings(settings) => self.handoff_settings = settings,
                 Event::Show => {
-                    self.user_interacted = true;
                     Self::show_window(ctx);
                 }
                 Event::Name(name) => {
@@ -843,7 +855,6 @@ impl App {
                     }
                 }
                 Event::Connections(list) => {
-                    let was_empty = self.connections.is_empty();
                     self.connections = list
                         .into_iter()
                         .map(|c| (c.fingerprint.clone(), c))
@@ -853,19 +864,6 @@ impl App {
                     {
                         let addr = self.peer_address(&first_fp);
                         self.select(first_fp, addr);
-                    }
-                    if was_empty && !self.connections.is_empty() {
-                        if !self.had_connection
-                            && !self.user_interacted
-                            && std::env::var("RAVEL_DEBUG").as_deref() != Ok("1")
-                            && self.can_hide
-                            && (self.tray.is_some() || self.hide_tray)
-                        {
-                            Self::hide_window(ctx);
-                        }
-                        self.had_connection = true;
-                    } else if !was_empty && self.connections.is_empty() && self.had_connection {
-                        Self::show_window(ctx);
                     }
                 }
                 Event::Connecting(list) => {
@@ -976,12 +974,10 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.offer.is_some() {
                     if ui.button("Cancel PIN").clicked() {
-                        self.user_interacted = true;
                         self.command(Command::CancelPin);
                         self.offer = None;
                     }
                 } else if ui.button("Show PIN on this device").clicked() {
-                    self.user_interacted = true;
                     self.command(Command::OfferPin);
                 }
             });
@@ -1052,7 +1048,6 @@ impl App {
                             )
                             .clicked()
                         {
-                            self.user_interacted = true;
                             let pin = Zeroizing::new(self.pin.clone());
                             self.pin.zeroize();
                             let result = self.worker.command(Command::Pair {
@@ -1067,7 +1062,6 @@ impl App {
                             }
                         }
                         if ui.button("Cancel").clicked() {
-                            self.user_interacted = true;
                             self.pairing_pending = false;
                             self.pair_step = PairStep::None;
                         }
@@ -1091,10 +1085,8 @@ impl App {
                         ui.label("This device's fingerprint:");
                         ui.add(
                             egui::Label::new(
-                                RichText::new(pretty_fingerprint(
-                                    &self.worker.identity.fingerprint,
-                                ))
-                                .monospace(),
+                                RichText::new(pretty_fingerprint(&self.worker.fingerprint))
+                                    .monospace(),
                             )
                             .selectable(true),
                         );
@@ -1133,7 +1125,6 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.user_interacted = true;
                     self.select(fp.clone(), known_addr.clone());
                 }
 
@@ -1161,7 +1152,6 @@ impl App {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Unpair").clicked() {
-                        self.user_interacted = true;
                         self.command(Command::Revoke(fp.clone()));
                         if self.selected.as_deref() == Some(&fp) {
                             self.selected = None;
@@ -1169,12 +1159,10 @@ impl App {
                     }
                     if conn.is_some() {
                         if ui.button("Disconnect").clicked() {
-                            self.user_interacted = true;
                             self.command(Command::Disconnect(fp.clone()));
                         }
                     } else if is_connecting {
                         if ui.button("Cancel").clicked() {
-                            self.user_interacted = true;
                             self.command(Command::Disconnect(fp.clone()));
                         }
                     } else {
@@ -1183,7 +1171,6 @@ impl App {
                                 .then(|| self.address.trim().to_owned())
                         });
                         if ui.button("Connect").clicked() {
-                            self.user_interacted = true;
                             self.select(fp.clone(), connect_addr.clone());
                             if let Some(addr) = connect_addr {
                                 self.command(Command::Connect {
@@ -1210,7 +1197,6 @@ impl App {
             let is_selected = self.selected.as_deref() == Some(&peer.fingerprint);
             ui.horizontal(|ui| {
                 if ui.selectable_label(is_selected, &peer.name).clicked() {
-                    self.user_interacted = true;
                     self.select(peer.fingerprint.clone(), addr.clone());
                 }
                 if let Some(a) = &addr {
@@ -1220,7 +1206,6 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Pair").clicked() {
-                        self.user_interacted = true;
                         self.select(peer.fingerprint.clone(), addr);
                         self.pair_step = PairStep::Pin;
                     }
@@ -1248,7 +1233,6 @@ impl App {
                 .add_enabled(!trimmed_addr.is_empty(), egui::Button::new("Connect"))
                 .clicked()
             {
-                self.user_interacted = true;
                 if let Some(fp) = &selected_trusted {
                     self.peer_addresses.insert(fp.clone(), trimmed_addr.clone());
                 }
@@ -1261,7 +1245,6 @@ impl App {
                 .add_enabled(!trimmed_addr.is_empty(), egui::Button::new("Pair with PIN"))
                 .clicked()
             {
-                self.user_interacted = true;
                 self.pair_step = PairStep::Pin;
             }
         });
@@ -1272,7 +1255,6 @@ impl App {
             ui.heading("Screen layout & handoff");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Refresh monitors").clicked() {
-                    self.user_interacted = true;
                     self.command(Command::Probe);
                 }
                 if self.monitors.len() > 1 {
@@ -1295,7 +1277,6 @@ impl App {
                                     )
                                     .clicked()
                                 {
-                                    self.user_interacted = true;
                                     self.command(Command::Monitor(monitor.id));
                                 }
                             }
@@ -1366,7 +1347,6 @@ impl App {
             },
         );
         if previous != self.layout.transfer {
-            self.user_interacted = true;
             self.command(Command::Layout {
                 fingerprint: active_fp.clone(),
                 layout: self.layout,
@@ -1384,7 +1364,6 @@ impl App {
                     .selectable_label(self.layout.side == side, label)
                     .clicked()
                 {
-                    self.user_interacted = true;
                     self.layout.side = side;
                     self.command(Command::Layout {
                         fingerprint: active_fp.clone(),
@@ -1393,7 +1372,6 @@ impl App {
                 }
             }
             if self.layout.alignment.abs() > 0.01 && ui.small_button("Center").clicked() {
-                self.user_interacted = true;
                 self.layout.alignment = 0.0;
                 self.command(Command::Layout {
                     fingerprint: active_fp.clone(),
@@ -1480,13 +1458,11 @@ impl App {
             let response = ui.interact(peer_rect, id, Sense::click_and_drag());
 
             if response.clicked() {
-                self.user_interacted = true;
                 let addr = self.peer_address(fp);
                 self.select(fp.clone(), addr);
             }
 
             if response.drag_started() {
-                self.user_interacted = true;
                 let addr = self.peer_address(fp);
                 self.select(fp.clone(), addr);
                 self.dragging = Some((fp.clone(), snapped_center));
@@ -1690,7 +1666,6 @@ impl App {
                         UpdateState::Checking(_) | UpdateState::Updating(_, _)
                     ) && ui.small_button("Check now").clicked()
                     {
-                        self.user_interacted = true;
                         self.last_update_check = Instant::now();
                         self.updates = Self::start_update_check();
                     }
@@ -1723,7 +1698,6 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.user_interacted = true;
                         let target = !self.autostart_enabled;
                         self.change_autostart(target);
                     }
@@ -1734,7 +1708,6 @@ impl App {
                         "Hide tray icon"
                     };
                     if ui.small_button(tray_label).clicked() {
-                        self.user_interacted = true;
                         self.hide_tray = !self.hide_tray;
                         if self.hide_tray {
                             self.tray = None;
@@ -1771,7 +1744,6 @@ impl eframe::App for App {
         while let Ok(action) = self.tray_events.try_recv() {
             match action {
                 TrayAction::Show => {
-                    self.user_interacted = true;
                     Self::show_window(ctx);
                 }
                 TrayAction::HideTray => {
@@ -1797,18 +1769,10 @@ impl eframe::App for App {
                 Err(error) => self.status = format!("Autostart failed: {error}"),
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(100));
+        ctx.request_repaint_after(Duration::from_secs(1));
         if self.exited || self.exit_at.is_some_and(|t| Instant::now() >= t) {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.can_hide && (self.tray.is_some() || self.hide_tray) {
-                Self::hide_window(ctx);
-            } else {
-                self.status = "Hiding needs X11/Xwayland on Linux".into();
-            }
         }
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(8.);
@@ -1831,7 +1795,6 @@ impl eframe::App for App {
                         && name_edit.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
-                    self.user_interacted = true;
                     self.command(Command::SetName(next_name));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1888,14 +1851,13 @@ impl eframe::App for App {
                             );
                         }
                         if resp
-                            .on_hover_text("Minimize to tray / background")
+                            .on_hover_text(
+                                "Close this window; Ravel keeps running in the background",
+                            )
                             .clicked()
                         {
-                            if self.can_hide && (self.tray.is_some() || self.hide_tray) {
-                                Self::hide_window(ctx);
-                            } else {
-                                self.status = "Hiding needs X11/Xwayland on Linux".into();
-                            }
+                            self.quitting = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
                     let sharing_button = if self.enabled {
@@ -1905,7 +1867,6 @@ impl eframe::App for App {
                         egui::Button::new("Start sharing")
                     };
                     if ui.add(sharing_button).clicked() {
-                        self.user_interacted = true;
                         if self.enabled {
                             self.worker.stop();
                             self.enabled = false;
@@ -1942,7 +1903,6 @@ impl eframe::App for App {
                         RichText::new(format!("Input host: {peer_name} → {}", self.name)).strong(),
                     );
                     if ui.button("Take control on this device").clicked() {
-                        self.user_interacted = true;
                         self.command(Command::TakeControl);
                     }
                 } else if !connected_names.is_empty() {
@@ -2177,7 +2137,6 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         self.pin.zeroize();
-        self.worker.stop();
     }
 }
 

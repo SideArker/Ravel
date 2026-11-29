@@ -30,6 +30,13 @@ pub struct Backend {
     #[allow(dead_code)]
     armed_sides: Vec<Side>,
     repeat: Option<(u32, std::time::Instant)>,
+    capture_repeat: Option<CaptureRepeat>,
+}
+#[derive(Clone, Copy)]
+struct CaptureRepeat {
+    side: Option<Side>,
+    code: u32,
+    deadline: tokio::time::Instant,
 }
 // A single backend lives for the session; boxing would add indirection to save a few hundred bytes.
 #[allow(clippy::large_enum_variant)]
@@ -129,6 +136,7 @@ impl Backend {
                         held: Held::default(),
                         armed_sides: Vec::new(),
                         repeat: None,
+                        capture_repeat: None,
                     });
                 }
                 let mut capture =
@@ -170,6 +178,7 @@ impl Backend {
                     held: Held::default(),
                     armed_sides: Vec::new(),
                     repeat: None,
+                    capture_repeat: None,
                 });
             }
             let backend = x11::X11::new(selected)?;
@@ -185,6 +194,7 @@ impl Backend {
                 held: Held::default(),
                 armed_sides: Vec::new(),
                 repeat: None,
+                capture_repeat: None,
             })
         }
         #[cfg(windows)]
@@ -208,6 +218,7 @@ impl Backend {
                 held: Held::default(),
                 armed_sides: Vec::new(),
                 repeat: None,
+                capture_repeat: None,
             })
         }
         #[cfg(target_os = "macos")]
@@ -238,6 +249,7 @@ impl Backend {
                 held: Held::default(),
                 armed_sides: Vec::new(),
                 repeat: None,
+                capture_repeat: None,
             })
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -249,6 +261,7 @@ impl Backend {
         self.arm_sides(side.as_slice()).await
     }
     pub async fn arm_sides(&mut self, sides: &[Side]) -> Result<()> {
+        self.capture_repeat = None;
         let mut unique = Vec::new();
         let bounds = monitor_bounds(&self.monitors)?;
         for &side in sides {
@@ -294,26 +307,58 @@ impl Backend {
         self.next_with_side().await.map(|(_, e)| e)
     }
     pub async fn next_with_side(&mut self) -> Result<(Option<Side>, CaptureEvent)> {
-        match &mut self.platform {
+        let synthesize = match &self.platform {
             #[cfg(target_os = "linux")]
-            Platform::X11(x) => Ok((None, x.next().await?)),
-            #[cfg(target_os = "linux")]
-            Platform::Wayland { capture, .. } => next_native(capture).await,
-            #[cfg(target_os = "linux")]
-            Platform::Portal { capture, .. } => next_native(capture).await,
-            #[cfg(windows)]
-            Platform::Windows(capture) => next_native(capture).await,
-            #[cfg(target_os = "macos")]
-            Platform::MacOS { capture, .. } => next_native(capture).await,
+            Platform::Wayland { .. } | Platform::Portal { .. } => true,
             #[cfg(test)]
-            Platform::Test { events, .. } => events
-                .recv()
-                .await
-                .map(|e| (None, e))
-                .ok_or_else(|| anyhow::anyhow!("Test capture closed")),
+            Platform::Test { .. } => true,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+        let repeat = self.capture_repeat;
+        tokio::select! {
+            biased;
+            event = next_platform(&mut self.platform) => {
+                let (side, event) = event?;
+                if synthesize {
+                    match event {
+                        CaptureEvent::Begin { .. } => self.capture_repeat = None,
+                        CaptureEvent::Input(input_event::Event::Keyboard(input_event::KeyboardEvent::Key { key, state, .. })) => {
+                            if state != 0 && repeatable(key) {
+                                self.capture_repeat = Some(CaptureRepeat {
+                                    side,
+                                    code: key,
+                                    deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+                                });
+                            } else if state == 0 && repeat.is_some_and(|r| r.code == key) {
+                                self.capture_repeat = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok((side, event))
+            }
+            _ = async {
+                match repeat {
+                    Some(repeat) => tokio::time::sleep_until(repeat.deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let mut repeat = repeat.expect("repeat deadline requires a held key");
+                repeat.deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(32);
+                self.capture_repeat = Some(repeat);
+                Ok((repeat.side, CaptureEvent::Input(input_event::Event::Keyboard(input_event::KeyboardEvent::Key {
+                    time: 0,
+                    key: repeat.code,
+                    state: 1,
+                }))))
+            }
         }
     }
+
     pub async fn release_capture(&mut self) -> Result<()> {
+        self.capture_repeat = None;
         match &mut self.platform {
             #[cfg(target_os = "linux")]
             Platform::X11(x) => x.release()?,
@@ -433,6 +478,22 @@ impl Backend {
             self.check_fullscreen()?;
         }
         if !self.held.update(event) {
+            let source_repeats = match &self.platform {
+                #[cfg(target_os = "linux")]
+                Platform::Wayland { .. } => true,
+                #[cfg(test)]
+                Platform::Test { .. } => true,
+                #[allow(unreachable_patterns)]
+                _ => false,
+            };
+            if source_repeats
+                && let Input::Key { code, down: true } = event
+                && repeatable(code)
+            {
+                // Repeats come from the source; the virtual keymap disables receiver repeats.
+                self.inject_raw(Input::Key { code, down: false })?;
+                self.inject_raw(event)?;
+            }
             return Ok(());
         }
         #[cfg(windows)]
@@ -546,6 +607,26 @@ impl Drop for Backend {
         let _ = self.release_input();
     }
 }
+async fn next_platform(platform: &mut Platform) -> Result<(Option<Side>, CaptureEvent)> {
+    match platform {
+        #[cfg(target_os = "linux")]
+        Platform::X11(x) => Ok((None, x.next().await?)),
+        #[cfg(target_os = "linux")]
+        Platform::Wayland { capture, .. } => next_native(capture).await,
+        #[cfg(target_os = "linux")]
+        Platform::Portal { capture, .. } => next_native(capture).await,
+        #[cfg(windows)]
+        Platform::Windows(capture) => next_native(capture).await,
+        #[cfg(target_os = "macos")]
+        Platform::MacOS { capture, .. } => next_native(capture).await,
+        #[cfg(test)]
+        Platform::Test { events, .. } => events
+            .recv()
+            .await
+            .map(|e| (None, e))
+            .ok_or_else(|| anyhow::anyhow!("Test capture closed")),
+    }
+}
 async fn arm_native(
     capture: &mut InputCapture,
     armed: &mut Vec<Side>,
@@ -644,6 +725,109 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use input_event::{Event, KeyboardEvent};
+
+    fn key(code: u32, down: bool) -> CaptureEvent {
+        CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key: code,
+            state: u8::from(down),
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_key_release_wins_over_repeat_after_sender_stall() {
+        for code in [30, 57] {
+            let (mut backend, capture, _) = Backend::test();
+            capture.send(key(code, true)).await.unwrap();
+            assert_eq!(backend.next().await.unwrap(), key(code, true));
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            capture.send(key(code, false)).await.unwrap();
+            assert_eq!(backend.next().await.unwrap(), key(code, false));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), backend.next())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_key_repeats_at_source_without_catch_up_bursts() {
+        let (mut backend, capture, _) = Backend::test();
+        capture.send(key(57, true)).await.unwrap();
+        backend.next().await.unwrap();
+        let started = tokio::time::Instant::now();
+        assert_eq!(backend.next().await.unwrap(), key(57, true));
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(500));
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert_eq!(backend.next().await.unwrap(), key(57, true));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(31), backend.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(backend.next().await.unwrap(), key(57, true));
+        backend.release_capture().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), backend.next())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn modifiers_and_locks_do_not_repeat_at_source() {
+        for code in [29, 42, 54, 56, 97, 100, 125, 126, 58, 69, 70] {
+            let (mut backend, capture, _) = Backend::test();
+            capture.send(key(code, true)).await.unwrap();
+            backend.next().await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), backend.next())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn source_repeats_keep_keys_held_and_do_not_repeat_modifiers() {
+        let (mut backend, _capture, trace) = Backend::test();
+        let shift = Input::Key {
+            code: 42,
+            down: true,
+        };
+        let space = Input::Key {
+            code: 57,
+            down: true,
+        };
+        backend.inject(shift).unwrap();
+        backend.inject(space).unwrap();
+        // Maintenance while the physical release is delayed must inject nothing.
+        for _ in 0..100 {
+            backend.maintenance().unwrap();
+        }
+        assert_eq!(trace.state.borrow().injected, vec![shift, space]);
+        backend.inject(shift).unwrap();
+        backend.inject(space).unwrap();
+        assert_eq!(
+            trace.state.borrow().injected,
+            vec![
+                shift,
+                space,
+                Input::Key {
+                    code: 57,
+                    down: false
+                },
+                space,
+            ]
+        );
+        assert!(backend.held.keys.contains(&57));
+        assert!(backend.held.keys.contains(&42));
+        backend.release_input().unwrap();
+        assert!(backend.held.keys.is_empty());
+    }
+
     #[tokio::test]
     async fn internal_monitor_edge_is_not_armed_for_remote_handoff() {
         let (mut backend, _, _) = Backend::test();
@@ -953,6 +1137,7 @@ impl Backend {
                 held: Held::default(),
                 armed_sides: Vec::new(),
                 repeat: None,
+                capture_repeat: None,
             },
             tx,
             trace,

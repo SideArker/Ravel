@@ -18,7 +18,7 @@ pub struct HandoffSettings {
 impl Default for HandoffSettings {
     fn default() -> Self {
         Self {
-            push_distance: 96.,
+            push_distance: 192.,
             timeout_ms: 1500,
         }
     }
@@ -251,6 +251,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::load(dir.path()).unwrap();
         assert_eq!(store.handoff_settings(), HandoffSettings::default());
+        assert_eq!(store.handoff_settings().push_distance, 192.);
         let fp = "ef".repeat(32);
         store.trust(fp.clone(), "Keep paired".into()).unwrap();
         let settings = HandoffSettings {

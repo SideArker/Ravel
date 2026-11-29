@@ -11,7 +11,7 @@ pub struct Display {
     pub scale: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Monitor {
     pub id: String,
     pub display: Display,

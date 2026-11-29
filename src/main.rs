@@ -40,6 +40,8 @@ fn run() -> Result<()> {
     let mut probe = false;
     let mut smoke = false;
     let mut foreground = false;
+    let mut daemon = false;
+    let mut gui = false;
     let mut uninstall = false;
     let mut status = false;
     let mut autostart = None;
@@ -58,6 +60,8 @@ fn run() -> Result<()> {
             "--probe-backend" => probe = true,
             "--smoke-gui" => smoke = true,
             "--foreground" => foreground = true,
+            "--daemon" => daemon = true,
+            "--gui" => gui = true,
             "--uninstall" | "uninstall" => uninstall = true,
             "--status" | "status" => status = true,
             "autostart" | "--autostart" => {
@@ -76,7 +80,7 @@ fn run() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Ravel — LAN mouse & keyboard sharing\n\nCommands: status, stop, quit, uninstall, autostart enable|disable|status\n\nOptions: --version --uninstall --name NAME --port PORT --state-dir PATH --stop --kill-all --probe-backend --smoke-gui --foreground\nSee README.md and docs/operation.md for pairing, backends and stop bindings."
+                    "Ravel — LAN mouse & keyboard sharing\n\nCommands: status, stop, quit, uninstall, autostart enable|disable|status\n\nOptions: --version --uninstall --name NAME --port PORT --state-dir PATH --stop --kill-all --probe-backend --smoke-gui --foreground --daemon\nSee README.md and docs/operation.md for pairing, backends and stop bindings."
                 );
                 return Ok(());
             }
@@ -89,6 +93,8 @@ fn run() -> Result<()> {
             kill_all,
             probe,
             smoke,
+            daemon,
+            gui,
             uninstall,
             status,
             autostart.is_some()
@@ -155,15 +161,30 @@ fn run() -> Result<()> {
             backend.close().await
         });
     }
-    if !smoke && !foreground && std::env::var_os("RAVEL_DAEMON_CHILD").is_none() {
-        return start_or_show_daemon(&directory);
-    }
     let store = ravel::store::Store::load(&directory)?;
     let name = store
         .name()
         .map(str::to_owned)
         .or(name)
         .unwrap_or_else(default_device_name);
+    if !smoke && !foreground && !daemon && !gui {
+        return start_or_show_daemon(&directory, &name, port);
+    }
+    if daemon {
+        let worker = Worker::start(directory.clone(), name, port, None)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(runtime::serve(worker, directory));
+    }
+    if gui {
+        let worker = match Worker::connect(directory.clone()) {
+            Ok(worker) => worker,
+            Err(_) if runtime::request_show(&directory).is_ok() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        return run_gui(worker, name, smoke);
+    }
     let worker = match Worker::start(directory.clone(), name.clone(), port, None) {
         Ok(worker) => worker,
         Err(error) => {
@@ -176,8 +197,11 @@ fn run() -> Result<()> {
             return Err(error);
         }
     };
-    #[allow(unused_mut)] // Linux may select Xwayland for reversible tray hiding.
-    let mut options = eframe::NativeOptions {
+    run_gui(worker, name, smoke)
+}
+
+fn run_gui(worker: Worker, name: String, smoke: bool) -> Result<()> {
+    let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_app_id("ravel")
             .with_icon(ravel::gui::window_icon())
@@ -185,53 +209,83 @@ fn run() -> Result<()> {
             .with_min_inner_size([640., 560.]),
         ..Default::default()
     };
-    #[cfg(target_os = "linux")]
-    let can_hide = std::env::var_os("DISPLAY").is_some() && x11rb::connect(None).is_ok();
-    #[cfg(not(target_os = "linux"))]
-    let can_hide = true;
-    #[cfg(target_os = "linux")]
-    if can_hide {
-        // Wayland/winit cannot hide and later remap a toplevel. Xwayland gives
-        // this GUI a reversible hide operation while input still uses Wayland.
-        options.event_loop_builder = Some(Box::new(|builder| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            builder.with_x11();
-        }));
-    } else {
-        // Hyprland may stop frame callbacks for offscreen windows. Waiting for
-        // vsync then blocks EGL swap and prevents the GUI from handling events.
-        options.vsync = false;
-    }
     eframe::run_native(
         "Ravel",
         options,
-        Box::new(move |_| Ok(Box::new(App::new(worker, name, smoke, can_hide)))),
+        Box::new(move |_| Ok(Box::new(App::new(worker, name, smoke)))),
     )
     .map_err(|e| anyhow::anyhow!("Cannot launch GUI: {e}"))
 }
 
-fn start_or_show_daemon(directory: &Path) -> Result<()> {
-    match identity::lock_directory(directory) {
-        Ok(lock) => drop(lock),
-        Err(error) => {
-            if runtime::request_show(directory).is_ok() {
-                return Ok(());
-            }
-            return Err(error);
+fn start_or_show_daemon(directory: &Path, name: &str, port: u16) -> Result<()> {
+    let start_daemon = match identity::lock_directory(directory) {
+        Ok(lock) => {
+            drop(lock);
+            true
         }
+        Err(error) => match runtime::is_running(directory) {
+            Ok(true) => false,
+            _ => return Err(error),
+        },
+    };
+    if start_daemon {
+        let _ = std::fs::remove_file(directory.join("daemon.json"));
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("--daemon")
+            .arg("--state-dir")
+            .arg(directory)
+            .arg("--name")
+            .arg(name)
+            .arg("--port")
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let mut log_options = OpenOptions::new();
+        log_options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+            log_options.mode(0o600);
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0000_0008); // DETACHED_PROCESS
+        }
+        command.stderr(Stdio::from(log_options.open(directory.join("daemon.log"))?));
+        command.spawn()?;
     }
+    let endpoint = directory.join("daemon.json");
+    let started = std::time::Instant::now();
+    while !endpoint.is_file() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(
+        endpoint.is_file(),
+        "Ravel daemon did not start; see daemon.log"
+    );
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(std::env::args_os().skip(1))
-        .env("RAVEL_DAEMON_CHILD", "1")
+        .arg("--gui")
+        .arg("--state-dir")
+        .arg(directory)
+        .arg("--name")
+        .arg(name)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    let mut log_options = OpenOptions::new();
-    log_options.create(true).append(true);
     #[cfg(unix)]
     {
-        use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
-        log_options.mode(0o600);
+        use std::os::unix::process::CommandExt;
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -245,9 +299,14 @@ fn start_or_show_daemon(directory: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0000_0008); // DETACHED_PROCESS
+        command.creation_flags(0x0000_0008);
     }
-    command.stderr(Stdio::from(log_options.open(directory.join("daemon.log"))?));
+    command.stderr(Stdio::from(
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("daemon.log"))?,
+    ));
     command.spawn()?;
     Ok(())
 }

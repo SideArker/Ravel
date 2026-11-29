@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -12,7 +13,7 @@ use std::{
 use tokio::sync::mpsc;
 
 pub const SERVICE: &str = "_ravel._tcp.local.";
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Peer {
     pub service: String,
     pub name: String,

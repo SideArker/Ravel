@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use input_event::{Event, KeyboardEvent, PointerEvent};
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -20,7 +21,7 @@ use tokio::{
 pub trait StreamIo: AsyncRead + AsyncWrite + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Unpin> StreamIo for T {}
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeerConnection {
     pub fingerprint: String,
     pub name: String,
@@ -64,13 +65,13 @@ pub struct Signals {
     pub feedback: mpsc::Sender<Feedback>,
     pub take_control: watch::Receiver<u64>,
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Feedback {
     Controller(Direction),
     Handoff { progress: f32, incoming: bool },
     Disconnected,
 }
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Direction {
     #[default]
     Local,
@@ -450,12 +451,17 @@ struct HubGate {
 }
 
 struct PeerSession {
+    session_id: u64,
     remote_monitor: Display,
     remote_desktop: Display,
     layout: Layout,
     outgoing: mpsc::Sender<Message>,
     urgent_stop: mpsc::Sender<oneshot::Sender<()>>,
     _tasks: Tasks,
+}
+
+fn is_current_session(current_id: Option<u64>, event_id: u64) -> bool {
+    current_id == Some(event_id)
 }
 
 struct ReadyPeer {
@@ -657,7 +663,8 @@ async fn run_hub_inner(
     let mut held = Held::default();
     let mut handoff: Option<HubGate> = None;
     let mut rearm_at: Option<Instant> = None;
-    let (incoming_tx, mut incoming_rx) = mpsc::channel::<(String, Result<Message>)>(256);
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<(String, u64, Result<Message>)>(256);
+    let mut next_session_id = 0_u64;
     let mut handshakes = tokio::task::JoinSet::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
     let mut tick = tokio::time::interval(Duration::from_millis(25));
@@ -862,8 +869,11 @@ async fn run_hub_inner(
                         let (mut reader, mut writer) = tokio::io::split(ready.stream);
                         let (outgoing, mut outgoing_rx) = mpsc::channel(128);
                         let (urgent_stop, mut stop_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
+                        let session_id = next_session_id;
+                        next_session_id = next_session_id.wrapping_add(1);
                         let fp_read = ready.fingerprint.clone();
                         let incoming_read = incoming_tx.clone();
+                        let read_session_id = session_id;
                         let reader_task = tokio::task::spawn_local(async move {
                             loop {
                                 let result = match tokio::time::timeout(Duration::from_secs(4), protocol::read(&mut reader)).await {
@@ -871,13 +881,14 @@ async fn run_hub_inner(
                                     Err(_) => Err(anyhow!("Peer timeout")),
                                 };
                                 let failed = result.is_err();
-                                if incoming_read.send((fp_read.clone(), result)).await.is_err() || failed {
+                                if incoming_read.send((fp_read.clone(), read_session_id, result)).await.is_err() || failed {
                                     break;
                                 }
                             }
                         });
                         let fp_write = ready.fingerprint.clone();
                         let incoming_err = incoming_tx.clone();
+                        let write_session_id = session_id;
                         let writer_task = tokio::task::spawn_local(async move {
                             loop {
                                 let (message, ack) = tokio::select! {
@@ -891,7 +902,7 @@ async fn run_hub_inner(
                                     Err(_) => Err(anyhow!("Peer write timeout")),
                                 };
                                 if let Err(error) = result {
-                                    let _ = incoming_err.send((fp_write.clone(), Err(error))).await;
+                                    let _ = incoming_err.send((fp_write.clone(), write_session_id, Err(error))).await;
                                     break;
                                 }
                                 if let Some(ack) = ack {
@@ -911,6 +922,7 @@ async fn run_hub_inner(
                         peers.insert(
                             ready.fingerprint.clone(),
                             PeerSession {
+                                session_id,
                                 remote_monitor: ready.remote_display,
                                 remote_desktop: ready.remote_desktop,
                                 layout: ready.layout,
@@ -953,8 +965,8 @@ async fn run_hub_inner(
                     }
                 }
             },
-            Some((fp, msg_res)) = incoming_rx.recv() => {
-                if !peers.contains_key(&fp) {
+            Some((fp, session_id, msg_res)) = incoming_rx.recv() => {
+                if !is_current_session(peers.get(&fp).map(|peer| peer.session_id), session_id) {
                     continue;
                 }
                 if !signals.store.borrow().trusted(&fp) {
@@ -1271,6 +1283,13 @@ async fn run_hub_inner(
 mod tests {
     use super::*;
     #[test]
+    fn stale_connection_events_do_not_match_a_reconnected_peer() {
+        assert!(!is_current_session(Some(2), 1));
+        assert!(is_current_session(Some(2), 2));
+        assert!(!is_current_session(None, 1));
+    }
+
+    #[test]
     fn handoff_requires_outward_motion_and_resets_on_inward_motion() {
         for (side, dx, dy) in [
             (Side::Left, -1., 0.),
@@ -1281,8 +1300,8 @@ mod tests {
             let mut gate = HandoffGate::new([0., 0.], HandoffSettings::default());
             assert!(gate.push(side, dx * 20., dy * 20.) < 1.);
             assert_eq!(gate.push(side, -dx * 30., -dy * 30.), 0.);
-            assert!(gate.push(side, dx * 48., dy * 48.) < 1.);
-            assert_eq!(gate.push(side, dx * 48., dy * 48.), 1.);
+            assert!(gate.push(side, dx * 96., dy * 96.) < 1.);
+            assert_eq!(gate.push(side, dx * 96., dy * 96.), 1.);
             assert!(
                 !gate
                     .expired(gate.started + Duration::from_millis(1500) - Duration::from_millis(1))

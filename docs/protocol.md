@@ -1,4 +1,4 @@
-# Protocol and threat model (version 3)
+# Protocol and threat model (version 6)
 
 Ravel is an IPv4 LAN application for two devices. Discovery is an untrusted hint.
 Names and addresses never authorize input. No backend, UDP input, plaintext
@@ -66,7 +66,7 @@ An outward 48-unit push at the edge is required before Enter. A receiving device
 can send ReturnControl over the authenticated session; the sender responds with
 Leave and releases capture. The receiver releases held input on Leave. A return
 request after Leave is harmless. Conflicting ownership still fails the session.
-Version 2 peers are excluded
+Older peers are excluded
 by the version check and discovery filter, so both devices must update together.
 
 Heartbeats every 1 second, inbound inactivity timeout 4 seconds. Read/write and
@@ -93,3 +93,20 @@ active authenticated session. Bound concurrent handshakes and UI/event queues.
 A compromised paired device can inject input intentionally; revoke it immediately.
 Local malware and users with access to the account are outside the protection
 boundary. OS elevation/secure desktops are unsupported.
+
+## Source-controlled repeat on wlroots Wayland
+
+The wlroots virtual keyboard uses the receiver's keymap with key repeat disabled.
+Keys remain held until their physical release, including modifiers and shortcuts.
+An additional key-down for an already held, repeatable key requests exactly one
+repeat (a release/press pair). Network delay alone cannot request a repeat.
+Windows, macOS and X11 capture supply native repeats; layer-shell and portal
+capture synthesize them at the source after 500 ms, then every 32 ms. Queued
+physical releases are processed before repeat timers, and timers skip missed
+intervals rather than emitting catch-up bursts. Disarming or releasing capture
+cancels its repeat timer.
+
+Protocol 6 requires both computers to update: an older Wayland sender does not
+send the repeat presses needed by the new wlroots receiver. This change does
+not disable desktop repeat for X11 or portal receivers, whose injection paths
+retain their existing repeat behavior.

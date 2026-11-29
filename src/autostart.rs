@@ -33,7 +33,7 @@ pub fn service_unit(exe: &Path) -> Result<String> {
         .replace('%', "%%")
         .replace('$', "$$");
     Ok(format!(
-        "[Unit]\nDescription=Ravel mouse and keyboard sharing\nAfter=graphical-session-pre.target\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"{escaped}\" --foreground\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=graphical-session.target\n"
+        "[Unit]\nDescription=Ravel background service\nAfter=graphical-session-pre.target\nPartOf=graphical-session.target\n\n[Service]\nType=simple\nExecStart=\"{escaped}\" --daemon\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=graphical-session.target\n"
     ))
 }
 
@@ -95,9 +95,9 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn unit_uses_foreground_graphical_lifecycle_and_escapes_paths() {
+    fn unit_starts_background_daemon_and_escapes_paths() {
         let unit = service_unit(Path::new("/home/test/a \"b\"/%R/$ravel")).unwrap();
-        assert!(unit.contains("ExecStart=\"/home/test/a \\\"b\\\"/%%R/$$ravel\" --foreground"));
+        assert!(unit.contains("ExecStart=\"/home/test/a \\\"b\\\"/%%R/$$ravel\" --daemon"));
         assert!(unit.contains("WantedBy=graphical-session.target"));
         assert!(unit.contains("PartOf=graphical-session.target"));
         assert!(!unit.contains("After=graphical-session.target\n"));

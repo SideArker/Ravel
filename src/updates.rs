@@ -227,7 +227,7 @@ fn set_platform_autostart(enabled: bool) -> Result<()> {
             .to_string_lossy()
             .replace('\'', "''");
         let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_str}');$s.TargetPath='{exe_str}';$s.WorkingDirectory='{work_dir}';$s.Description='Ravel LAN sharing';$s.Save()"
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_str}');$s.TargetPath='{exe_str}';$s.Arguments='--daemon';$s.WorkingDirectory='{work_dir}';$s.Description='Ravel LAN sharing';$s.Save()"
         );
         let status = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -244,7 +244,7 @@ fn set_platform_autostart(enabled: bool) -> Result<()> {
     {
         let exe_str = exe.to_string_lossy();
         let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.sidearker.ravel</string>\n<key>ProgramArguments</key><array><string>{exe_str}</string></array>\n<key>RunAtLoad</key><true/>\n</dict></plist>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.sidearker.ravel</string>\n<key>ProgramArguments</key><array><string>{exe_str}</string><string>--daemon</string></array>\n<key>RunAtLoad</key><true/>\n</dict></plist>\n"
         );
         std::fs::write(&path, plist).context("Cannot write LaunchAgent plist")?;
         Ok(())

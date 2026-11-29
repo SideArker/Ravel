@@ -28,7 +28,7 @@ See [verification](verification.md) for exactly what has been exercised.
    connected: the choice is saved for this pair and synced to the other PC for
    future connections. Return to local control before changing it. Either PC can
    reclaim its own input with **Take control on this device**, regardless of mode.
-7. Push outward through the configured edge by 96 motion units within 1.5 seconds until the handoff indicator fills. Moving inward reduces the accumulated push.
+7. Push outward through the configured edge by 192 motion units within 1.5 seconds until the handoff indicator fills. Moving inward reduces the accumulated push.
    Mouse and keyboard input then go to the other device. Both devices can be the
    sender; the header shows which device currently controls the other. The
    receiving device can press **Take control on this device** to return control
@@ -42,17 +42,16 @@ device** if it is not connected. With exactly one paired device saved, Ravel
 also tries to reconnect automatically on startup. A PIN is only needed for
 first pairing or after unpairing.
 
-Both devices must run this development build (protocol version 5). Older released builds cannot connect to it. The connection is
+Both devices must run this development build (protocol version 6). Older released builds cannot connect to it. The connection is
 OS-neutral: Linux↔Linux, Windows↔Windows, macOS↔macOS and mixed-OS pairs use the same pairing
 and TLS session, subject to the local backend working on each endpoint. See the
 [compatibility plan](compatibility.md) for desktop coverage and remaining native QA.
 
-Plain `ravel` starts a detached process. The GUI is visible without a connection
-and hides in the tray once connected. **Minimize to background** and the
-window's close button hide it sooner while the network worker continues.
-Click the tray icon, choose **Open Ravel** from its menu, or run `ravel` again
-to reopen it. A pure Wayland session without Xwayland cannot hide and restore
-this window. Login autostart is described in
+Plain `ravel` starts the headless daemon if needed, then opens its GUI in a
+separate process. The daemon owns the network service and sharing sessions.
+Closing the GUI exits it and frees its memory; the daemon keeps running. Run
+`ravel` again to reopen the GUI, or use `ravel --daemon` to start only the
+service. Login autostart starts the daemon without opening a window and is described in
 [background operation](background.md).
 
 A positive alignment shifts the peer down along a vertical edge, or right along
@@ -127,12 +126,12 @@ implemented; disconnect sharing before gaming on those platforms.
 **Stop sharing** disables incoming control, sends Stop to the connected peer,
 closes sessions, cancels PINs, releases held keys/buttons, and pauses automatic
 reconnect. The button then becomes **Start sharing**, which re-enables control
-and resumes connection attempts to the selected device. **Kill switch**, at the
-bottom of the window, also exits the local process. Closing the window
-hides it to the tray. Ctrl+Alt+Shift+Esc stops while sending; Windows and native X11
+and resumes connection attempts to the selected device. The **Kill switch**
+button sends Stop and closes the GUI; closing the window alone leaves the daemon
+running. Ctrl+Alt+Shift+Esc stops while sending; Windows and native X11
 and macOS also poll the chord while receiving. Local `ravel --stop` is an independent path
 that the worker checks every 100 ms. `ravel --kill-all` stops sharing on the
-connected peer and exits the local process. Use the same `--state-dir` if one was supplied.
+connected peer and exits the daemon. Use the same `--state-dir` if one was supplied.
 Do not kill the process to stop normal sharing: OS-level abrupt termination cannot
 guarantee release delivery.
 
@@ -227,7 +226,7 @@ it is never an encryption key or a substitute for fingerprint comparison. Read
 ## Settings and command line maintenance
 
 **Settings** saves local push strength (8–512 motion units) and push timeout
-(250–5000 ms). The defaults remain 96 units and 1500 ms. Lower strength makes
+(250–5000 ms). The defaults are 192 units and 1500 ms. Lower strength makes
 crossing easier; inward motion reduces accumulated progress. Changes apply to
 the next edge attempt, without re-pairing. Each PC uses its own settings.
 

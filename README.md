@@ -17,8 +17,8 @@
 - **Multi-device connections:** Connect and switch between multiple paired devices simultaneously (e.g., a laptop on your left and another machine on your right), with live per-device connection status.
 - **Interactive 2D screen layout:** Grab and drag your devices' boxes around your screen to position them on any edge (`Left`, `Right`, `Top`, `Bottom`) with custom alignment and live handoff updates — no reconnect required.
 - **Zero-trust LAN pairing:** Uses TLS 1.3 with persistent ECDSA P-256 device certificates, single-use 8-digit CPace PAKE PINs, and mutual fingerprint verification.
-- **Single-instance background daemon & tray:** Runs as a single background instance. Closing the window (`✕`) minimizes Ravel to the system tray (and you can even hide the tray icon and summon Ravel anytime from your system app launcher).
-- **Login autostart & automatic updates:** Optional one-click login autostart prompt on first launch, automatic hourly release checks, and built-in self-updating.
+- **Headless background daemon:** The network and input service runs without a GUI. Launch Ravel when you need to pair or configure devices; closing its window exits the GUI while the daemon keeps sharing.
+- **Login autostart & updates:** Optional login autostart for the headless daemon; release checks and built-in self-updates run when the GUI opens and hourly while it remains open.
 - **Cross-platform input backends:**
   - **Linux Wayland (wlroots / Hyprland / Sway):** `wlr-layer-shell` edge capture + virtual keyboard & pointer.
   - **Linux Wayland (GNOME / KDE Plasma):** XDG `InputCapture` + `RemoteDesktop` (libei / EIS) portals.

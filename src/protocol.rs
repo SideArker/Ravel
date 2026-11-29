@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 pub const MAX_FRAME: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
@@ -136,7 +136,7 @@ mod tests {
             panic!("expected Layout");
         };
         assert_eq!(read_back, layout);
-        assert_eq!(VERSION, 5);
+        assert_eq!(VERSION, 6);
     }
     #[test]
     fn rejects_invalid_input() {

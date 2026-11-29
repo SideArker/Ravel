@@ -1,5 +1,52 @@
 # Implementation evidence and release gates
 
+## 2026-11-29 headless daemon and on-demand GUI
+
+Normal `ravel` startup launches a detached `--daemon` process when needed, then
+starts a separate `--gui` client. The daemon owns the listener, discovery,
+pairing, and active sessions. The client uses a loopback TCP endpoint whose port
+and random authentication token are stored in a private state file. Closing
+the client releases its UI lock and process memory without stopping the daemon;
+the GUI's Stop/Kill switch sends a separate stop-sharing command. Autostart now
+starts `--daemon` without opening a window.
+
+The lifecycle regression test sends a settings command through the client,
+drops the client, confirms the daemon still owns the state lock, then requests
+daemon shutdown and confirms the lock is released. Current local checks:
+`cargo fmt --all -- --check`, `cargo check`, `cargo build`, `cargo test` (79
+passed, 3 ignored), and `git diff --check`. The Windows target is not installed
+on this host, and no Windows CPU/RAM measurement or native GUI close/reopen test
+was available; Windows process behavior still needs a native PC check.
+
+## 2026-11-29 delayed key releases on Hyprland / wlroots Wayland
+
+The wlroots receiver now installs its existing layout with per-key repeat disabled,
+and injects repeat presses only when the sender sends them. Keys and modifiers
+remain held until release. Layer-shell and portal senders generate repeats locally;
+Windows, macOS and X11 senders already capture native repeat events. Capture release
+or disarm cancels synthesized repeats. A queued physical release takes priority
+over an overdue repeat, and missed intervals do not produce catch-up bursts.
+Protocol 6 requires both computers to update; saved pairing state is unchanged.
+
+The regression command `cargo test --locked receiver_keymap_cannot_repeat` failed
+before the fix because the receiver map allowed repeat. It now passes for US,
+Polish, German and a combined US/Polish map, checking every key's repeat flag,
+symbols across groups and levels, and Shift/Caps Lock state. Paused-time capture
+tests cover letters/spaces, a two-second source stall with a queued release,
+intentional holds, repeat spacing, capture release, modifiers and locks. Session
+tests with delayed releases cover the single-peer loop and production hub loop;
+they use test input adapters rather than native keyboard injection.
+
+Local checks: `cargo test --workspace --locked` passed 78 tests with the three
+existing opt-in checks ignored; formatting, Clippy with warnings denied and the
+debug build passed. `target/debug/ravel --probe-backend` successfully constructed
+the layer-shell / wlroots backend on this Hyprland session (1920 x 1080); it did
+not inject input. The real two-laptop Wi-Fi failure has not been replayed, and
+no signal-strength or packet-delay measurements were taken. Native application
+typing, hold-to-repeat and held-key gestures still need a physical pair check
+with both laptops on protocol 6. X11 and GNOME/KDE portal receivers retain their
+existing repeat mechanisms and are outside this receiver-specific fix.
+
 ## 2026-11-23 working checkpoint, settings and Linux session support
 
 The user confirmed the `e49f883` development build restores physical mouse
@@ -117,9 +164,9 @@ Wayland/macOS fullscreen detection and physical two-PC interoperability are not
 covered by this release's checks. The exact earlier user-reported failure was
 not reproduced; the fixes address concrete failure mechanisms found in code.
 
-## 2026-11-15 background GUI correction
+## Historical evidence: single-process GUI lifecycle (2026-11-15)
 
-Plain `ravel` now spawns a detached process containing the GUI and network worker.
+At that time, plain `ravel` spawned a detached process containing the GUI and network worker.
 The GUI stays visible without a connection and hides after connection; tray
 activation or another `ravel` launch reopens it.
 On this Hyprland/Wayland host, winit's native Wayland visibility command had no
@@ -139,11 +186,9 @@ Current checks: `cargo fmt --all -- --check`,
 is covered by a session test that reads the Stop frame from the peer and checks
 held-input cleanup.
 
-The close-button and **Minimize to background** paths share the same hide command.
-The desktop was locked during the new run, so a real button click and live
-auto-hide after connection still need manual checks. The tray Windows and macOS
-behavior, login autostart after reboot, and a live two-device reconnection also
-need native checks. A run with
+That implementation's manual close/hide checks were not completed. Its tray
+Windows and macOS behavior, login autostart after reboot, and a live two-device
+reconnection needed native checks. A run with
 `DISPLAY` unset confirmed the native Wayland fallback leaves the GUI visible;
 winit cannot hide and later restore that toplevel.
 

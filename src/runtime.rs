@@ -9,23 +9,26 @@ use crate::{
     tls,
 };
 use anyhow::{Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, broadcast, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use zeroize::Zeroizing;
 
 pub enum Command {
+    StopSharing,
     OfferPin,
     CancelPin,
     Enable,
@@ -86,15 +89,176 @@ pub enum Event {
 }
 type RepaintSlot = Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Endpoint {
+    port: u16,
+    #[serde(with = "zeroizing_string")]
+    token: Zeroizing<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data")]
+enum WireCommand {
+    OfferPin,
+    CancelPin,
+    Enable,
+    Probe,
+    Monitor(String),
+    Pair {
+        address: String,
+        #[serde(with = "zeroizing_string")]
+        pin: Zeroizing<String>,
+        expected: Option<String>,
+    },
+    Connect {
+        address: String,
+        expected: Option<String>,
+    },
+    Disconnect(String),
+    Revoke(String),
+    Layout {
+        fingerprint: String,
+        layout: Layout,
+    },
+    SetName(String),
+    SetHideTray(bool),
+    SetHandoffSettings(crate::store::HandoffSettings),
+    MarkAutostartPrompted,
+    TakeControl,
+    StopSharing,
+    ConfirmResponse {
+        id: u64,
+        answer: bool,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data")]
+enum WireEvent {
+    Show,
+    Name(String),
+    HandoffSettings(crate::store::HandoffSettings),
+    Preferences {
+        hide_tray: bool,
+        autostart_prompted: bool,
+    },
+    Status(String),
+    Backend(String),
+    Monitors(Vec<Monitor>),
+    SelectedMonitor(Option<String>),
+    Peers(Vec<Peer>),
+    Trusted(BTreeMap<String, TrustedPeer>),
+    Connections(Vec<PeerConnection>),
+    Connecting(Vec<String>),
+    Pin {
+        #[serde(with = "zeroizing_string")]
+        value: Zeroizing<String>,
+        remaining_ms: u64,
+    },
+    PinClosed,
+    Confirm {
+        id: u64,
+        fingerprint: String,
+        name: String,
+        remaining_ms: u64,
+    },
+    Listening(u16),
+    Enabled(bool),
+    Feedback(Feedback),
+    Exited(Option<String>),
+}
+
+impl WireCommand {
+    fn from_command(command: Command) -> Option<Self> {
+        Some(match command {
+            Command::StopSharing => Self::StopSharing,
+            Command::OfferPin => Self::OfferPin,
+            Command::CancelPin => Self::CancelPin,
+            Command::Enable => Self::Enable,
+            Command::Probe => Self::Probe,
+            Command::Monitor(id) => Self::Monitor(id),
+            Command::Pair {
+                address,
+                pin,
+                expected,
+            } => Self::Pair {
+                address,
+                pin,
+                expected,
+            },
+            Command::Connect { address, expected } => Self::Connect { address, expected },
+            Command::Disconnect(fp) => Self::Disconnect(fp),
+            Command::Revoke(fp) => Self::Revoke(fp),
+            Command::Layout {
+                fingerprint,
+                layout,
+            } => Self::Layout {
+                fingerprint,
+                layout,
+            },
+            Command::SetName(name) => Self::SetName(name),
+            Command::SetHideTray(hide) => Self::SetHideTray(hide),
+            Command::SetHandoffSettings(settings) => Self::SetHandoffSettings(settings),
+            Command::MarkAutostartPrompted => Self::MarkAutostartPrompted,
+            Command::TakeControl => Self::TakeControl,
+        })
+    }
+}
+
+mod zeroizing_string {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(value: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.as_str().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
+}
+
+impl WireEvent {
+    fn cache_key(&self) -> Option<String> {
+        Some(match self {
+            Self::Show | Self::Exited(_) | Self::Confirm { .. } => return None,
+            Self::Name(_) => "name".into(),
+            Self::HandoffSettings(_) => "handoff".into(),
+            Self::Preferences { .. } => "preferences".into(),
+            Self::Status(_) => "status".into(),
+            Self::Backend(_) => "backend".into(),
+            Self::Monitors(_) => "monitors".into(),
+            Self::SelectedMonitor(_) => "selected-monitor".into(),
+            Self::Peers(_) => "peers".into(),
+            Self::Trusted(_) => "trusted".into(),
+            Self::Connections(_) => "connections".into(),
+            Self::Connecting(_) => "connecting".into(),
+            Self::Pin { .. } | Self::PinClosed => "pin".into(),
+            Self::Listening(_) => "listening".into(),
+            Self::Enabled(_) => "enabled".into(),
+            Self::Feedback(_) => "feedback".into(),
+        })
+    }
+}
+
 pub struct Worker {
     pub commands: mpsc::Sender<Command>,
     pub events: mpsc::Receiver<Event>,
-    pub identity: Arc<Identity>,
+    pub fingerprint: String,
+    pub directory: PathBuf,
     repaint: RepaintSlot,
-    _state_lock: std::fs::File,
+    _state_lock: Option<std::fs::File>,
+    _ui_lock: Option<std::fs::File>,
     stop: watch::Sender<u64>,
     quit: watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    remote: bool,
 }
 impl Worker {
     pub fn start(
@@ -106,6 +270,7 @@ impl Worker {
         validate_name(&name)?;
         let state_lock = crate::identity::lock_directory(&directory)?;
         let identity = Arc::new(Identity::load_or_create(&directory)?);
+        let fingerprint = identity.fingerprint.clone();
         let store = Store::load(&directory)?;
         if let Some(fp) = &auto_connect {
             crate::store::validate_fingerprint(fp)?;
@@ -122,6 +287,7 @@ impl Worker {
         let repaint_thread = repaint.clone();
         let identity_thread = identity.clone();
         let stop_thread = stop.clone();
+        let worker_directory = directory.clone();
         let thread = std::thread::Builder::new()
             .name("ravel-network".into())
             .spawn(move || {
@@ -162,18 +328,74 @@ impl Worker {
         Ok(Self {
             commands,
             events,
-            identity,
+            fingerprint,
+            directory: worker_directory,
             repaint,
-            _state_lock: state_lock,
+            _state_lock: Some(state_lock),
+            _ui_lock: None,
             stop,
             quit,
             thread: Some(thread),
+            remote: false,
+        })
+    }
+    pub fn connect(directory: PathBuf) -> Result<Self> {
+        let ui_lock = crate::identity::lock_named(&directory, "gui.lock", "Ravel GUI")?;
+        let fingerprint = crate::identity::fingerprint_from_disk(&directory)?;
+        let endpoint_path = directory.join("daemon.json");
+        let endpoint: Endpoint =
+            serde_json::from_slice(&crate::identity::read_private(&endpoint_path)?)?;
+        let (commands, command_rx) = mpsc::channel(32);
+        let (event_tx, events) = mpsc::channel(128);
+        let repaint: RepaintSlot = Arc::new(Mutex::new(None));
+        let repaint_thread = repaint.clone();
+        let endpoint_thread = endpoint.clone();
+        let quit = watch::channel(false).0;
+        let quit_thread = quit.subscribe();
+        let thread = std::thread::Builder::new()
+            .name("ravel-ui-client".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let result = runtime.map_err(anyhow::Error::from).and_then(|runtime| {
+                    runtime.block_on(remote_events(
+                        endpoint_thread,
+                        command_rx,
+                        event_tx.clone(),
+                        repaint_thread,
+                        quit_thread,
+                    ))
+                });
+                if let Err(error) = result {
+                    let _ = event_tx.try_send(Event::Exited(Some(format!(
+                        "Daemon connection ended: {error:#}"
+                    ))));
+                }
+            })?;
+        let (stop, _) = watch::channel(0);
+        Ok(Self {
+            commands,
+            events,
+            fingerprint,
+            directory,
+            repaint,
+            _state_lock: None,
+            _ui_lock: Some(ui_lock),
+            stop,
+            quit,
+            thread: Some(thread),
+            remote: true,
         })
     }
     pub fn set_repaint(&self, callback: impl Fn() + Send + Sync + 'static) {
         *self.repaint.lock().unwrap() = Some(Box::new(callback));
     }
     pub fn stop(&self) {
+        if self.remote {
+            let _ = self.commands.try_send(Command::StopSharing);
+            return;
+        }
         self.stop
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
@@ -185,12 +407,322 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        if self.remote {
+            let _ = self.quit.send(true);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            return;
+        }
         self.stop();
         let _ = self.quit.send(true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+async fn remote_events(
+    endpoint: Endpoint,
+    mut commands: mpsc::Receiver<Command>,
+    events: mpsc::Sender<Event>,
+    repaint: RepaintSlot,
+    mut quit: watch::Receiver<bool>,
+) -> Result<()> {
+    let stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port)).await?;
+    let (read, mut write) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read);
+    let auth = Zeroizing::new(serde_json::to_vec(endpoint.token.as_str())?);
+    write.write_all(&auth).await?;
+    write.write_all(b"\n").await?;
+    let (reply_tx, mut replies) = mpsc::channel::<WireCommand>(16);
+    let mut line = Zeroizing::new(String::new());
+    let mut seen_confirmations = BTreeSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            command = commands.recv() => {
+                let Some(command) = command else { break; };
+                if let Some(command) = WireCommand::from_command(command) {
+                    write_wire(&mut write, &command).await?;
+                }
+            }
+            reply = replies.recv() => {
+                if let Some(reply) = reply { write_wire(&mut write, &reply).await?; }
+            }
+            _ = quit.changed() => break,
+            result = reader.read_line(&mut line) => {
+                if result? == 0 { break; }
+                let message: WireEvent = serde_json::from_str(line.trim_end())?;
+                line.clear();
+                if let WireEvent::Confirm { id, .. } = &message
+                    && !seen_confirmations.insert(*id)
+                {
+                    continue;
+                }
+                let event = match message {
+                    WireEvent::Show => Event::Show,
+                    WireEvent::Name(v) => Event::Name(v),
+                    WireEvent::HandoffSettings(v) => Event::HandoffSettings(v),
+                    WireEvent::Preferences { hide_tray, autostart_prompted } => Event::Preferences { hide_tray, autostart_prompted },
+                    WireEvent::Status(v) => Event::Status(v),
+                    WireEvent::Backend(v) => Event::Backend(v),
+                    WireEvent::Monitors(v) => Event::Monitors(v),
+                    WireEvent::SelectedMonitor(v) => Event::SelectedMonitor(v),
+                    WireEvent::Peers(v) => Event::Peers(v),
+                    WireEvent::Trusted(v) => Event::Trusted(v),
+                    WireEvent::Connections(v) => Event::Connections(v),
+                    WireEvent::Connecting(v) => Event::Connecting(v),
+                    WireEvent::Pin { value, remaining_ms } => Event::Pin { value, deadline: Instant::now() + Duration::from_millis(remaining_ms) },
+                    WireEvent::PinClosed => Event::PinClosed,
+                    WireEvent::Confirm { id, fingerprint, name, remaining_ms } => {
+                        let (reply, answer) = oneshot::channel();
+                        let sender = reply_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(answer) = answer.await {
+                                let _ = sender.send(WireCommand::ConfirmResponse { id, answer }).await;
+                            }
+                        });
+                        Event::Confirm { fingerprint, name, deadline: Instant::now() + Duration::from_millis(remaining_ms), reply }
+                    }
+                    WireEvent::Listening(v) => Event::Listening(v),
+                    WireEvent::Enabled(v) => Event::Enabled(v),
+                    WireEvent::Feedback(v) => Event::Feedback(v),
+                    WireEvent::Exited(v) => Event::Exited(v),
+                };
+                events.send(event).await.map_err(|_| anyhow!("GUI event receiver closed"))?;
+                if let Some(callback) = repaint.lock().unwrap().as_ref() { callback(); }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_wire<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &impl Serialize,
+) -> Result<()> {
+    let bytes = Zeroizing::new(serde_json::to_vec(message)?);
+    writer.write_all(&bytes).await?;
+    writer.write_all(b"\n").await?;
+    Ok(())
+}
+
+struct ServerRequest(WireCommand);
+
+pub async fn serve(mut worker: Worker, directory: PathBuf) -> Result<()> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = Endpoint {
+        port: listener.local_addr()?.port(),
+        token: Zeroizing::new(hex::encode(rand::random::<[u8; 32]>())),
+    };
+    let endpoint_path = directory.join("daemon.json");
+    let endpoint_bytes = Zeroizing::new(serde_json::to_vec(&endpoint)?);
+    crate::identity::atomic_private(&endpoint_path, &endpoint_bytes, true)?;
+    let (events_tx, _) = broadcast::channel::<WireEvent>(256);
+    let (requests_tx, mut requests_rx) = mpsc::channel::<ServerRequest>(32);
+    let client_limit = Arc::new(Semaphore::new(8));
+    let snapshots = Arc::new(Mutex::new(BTreeMap::<String, WireEvent>::new()));
+    let pending = Arc::new(Mutex::new(BTreeMap::<u64, oneshot::Sender<bool>>::new()));
+    let mut next_confirmation = 1u64;
+    let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+    let mut result = Ok(());
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let Ok(permit) = client_limit.clone().try_acquire_owned() else { continue; };
+                        let token = endpoint.token.clone();
+                        let requests = requests_tx.clone();
+                        let events = events_tx.subscribe();
+                        let snapshots = snapshots.clone();
+                        tokio::spawn(async move { let _permit = permit; let _ = serve_client(stream, token, requests, events, snapshots).await; });
+                    }
+                    Err(error) => { result = Err(error.into()); break; }
+                }
+            }
+            event = worker.events.recv() => {
+                let Some(event) = event else { break; };
+                let exited = matches!(&event, Event::Exited(_));
+                if let Some(wire) = wire_event(event, &mut next_confirmation, &pending) {
+                    if let Some(key) = wire.cache_key() {
+                        snapshots.lock().unwrap().insert(key, wire.clone());
+                    } else if let WireEvent::Confirm { id, .. } = &wire {
+                        snapshots.lock().unwrap().insert(format!("confirm-{id}"), wire.clone());
+                    }
+                    let _ = events_tx.send(wire);
+                }
+                if exited { break; }
+            }
+            request = requests_rx.recv() => {
+                let Some(ServerRequest(command)) = request else { continue; };
+                match command {
+                    WireCommand::ConfirmResponse { id, answer } => {
+                        if let Some(reply) = pending.lock().unwrap().remove(&id) { let _ = reply.send(answer); }
+                        snapshots.lock().unwrap().remove(&format!("confirm-{id}"));
+                    }
+                    WireCommand::StopSharing => worker.stop(),
+                    command => if let Some(command) = worker_command(command) {
+                        if let Err(error) = worker.command(command) {
+                            let wire = WireEvent::Status(error.to_string());
+                            snapshots.lock().unwrap().insert("status".into(), wire.clone());
+                            let _ = events_tx.send(wire);
+                        }
+                    }
+                }
+            }
+            _ = cleanup.tick() => {
+                let mut pending = pending.lock().unwrap();
+                let expired: Vec<_> = pending.iter().filter_map(|(id, reply)| reply.is_closed().then_some(*id)).collect();
+                for id in expired {
+                    pending.remove(&id);
+                    snapshots.lock().unwrap().remove(&format!("confirm-{id}"));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(endpoint_path);
+    drop(worker);
+    result
+}
+
+fn wire_event(
+    event: Event,
+    next_confirmation: &mut u64,
+    pending: &Mutex<BTreeMap<u64, oneshot::Sender<bool>>>,
+) -> Option<WireEvent> {
+    Some(match event {
+        Event::Show => WireEvent::Show,
+        Event::Name(v) => WireEvent::Name(v),
+        Event::HandoffSettings(v) => WireEvent::HandoffSettings(v),
+        Event::Preferences {
+            hide_tray,
+            autostart_prompted,
+        } => WireEvent::Preferences {
+            hide_tray,
+            autostart_prompted,
+        },
+        Event::Status(v) => WireEvent::Status(v),
+        Event::Backend(v) => WireEvent::Backend(v),
+        Event::Monitors(v) => WireEvent::Monitors(v),
+        Event::SelectedMonitor(v) => WireEvent::SelectedMonitor(v),
+        Event::Peers(v) => WireEvent::Peers(v),
+        Event::Trusted(v) => WireEvent::Trusted(v),
+        Event::Connections(v) => WireEvent::Connections(v),
+        Event::Connecting(v) => WireEvent::Connecting(v),
+        Event::Pin { value, deadline } => WireEvent::Pin {
+            value,
+            remaining_ms: deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+        },
+        Event::PinClosed => WireEvent::PinClosed,
+        Event::Confirm {
+            fingerprint,
+            name,
+            deadline,
+            reply,
+        } => {
+            let id = *next_confirmation;
+            *next_confirmation = next_confirmation.wrapping_add(1).max(1);
+            pending.lock().unwrap().insert(id, reply);
+            WireEvent::Confirm {
+                id,
+                fingerprint,
+                name,
+                remaining_ms: deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            }
+        }
+        Event::Listening(v) => WireEvent::Listening(v),
+        Event::Enabled(v) => WireEvent::Enabled(v),
+        Event::Feedback(v) => WireEvent::Feedback(v),
+        Event::Exited(v) => WireEvent::Exited(v),
+    })
+}
+
+async fn serve_client(
+    stream: TcpStream,
+    token: Zeroizing<String>,
+    requests: mpsc::Sender<ServerRequest>,
+    mut events: broadcast::Receiver<WireEvent>,
+    snapshots: Arc<Mutex<BTreeMap<String, WireEvent>>>,
+) -> Result<()> {
+    let (read, mut write) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read);
+    let mut line = Zeroizing::new(String::new());
+    ensure!(
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await?? > 0,
+        "Missing daemon authentication"
+    );
+    let supplied = Zeroizing::new(serde_json::from_str::<String>(line.trim_end())?);
+    ensure!(
+        supplied.as_str() == token.as_str(),
+        "Invalid daemon authentication"
+    );
+    let initial_events: Vec<_> = snapshots.lock().unwrap().values().cloned().collect();
+    for event in &initial_events {
+        write_wire(&mut write, event).await?;
+    }
+    line.clear();
+    loop {
+        tokio::select! {
+            read = reader.read_line(&mut line) => {
+                if read? == 0 { break; }
+                let command: WireCommand = serde_json::from_str(line.trim_end())?;
+                line.clear();
+                if requests.send(ServerRequest(command)).await.is_err() { break; }
+            }
+            event = events.recv() => match event {
+                Ok(event) => write_wire(&mut write, &event).await?,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let latest: Vec<_> = snapshots.lock().unwrap().values().cloned().collect();
+                    for event in latest { write_wire(&mut write, &event).await?; }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn worker_command(command: WireCommand) -> Option<Command> {
+    Some(match command {
+        WireCommand::OfferPin => Command::OfferPin,
+        WireCommand::CancelPin => Command::CancelPin,
+        WireCommand::Enable => Command::Enable,
+        WireCommand::Probe => Command::Probe,
+        WireCommand::Monitor(id) => Command::Monitor(id),
+        WireCommand::Pair {
+            address,
+            pin,
+            expected,
+        } => Command::Pair {
+            address,
+            pin,
+            expected,
+        },
+        WireCommand::Connect { address, expected } => Command::Connect { address, expected },
+        WireCommand::Disconnect(fp) => Command::Disconnect(fp),
+        WireCommand::Revoke(fp) => Command::Revoke(fp),
+        WireCommand::Layout {
+            fingerprint,
+            layout,
+        } => Command::Layout {
+            fingerprint,
+            layout,
+        },
+        WireCommand::SetName(name) => Command::SetName(name),
+        WireCommand::SetHideTray(hide) => Command::SetHideTray(hide),
+        WireCommand::SetHandoffSettings(settings) => Command::SetHandoffSettings(settings),
+        WireCommand::MarkAutostartPrompted => Command::MarkAutostartPrompted,
+        WireCommand::TakeControl => Command::TakeControl,
+        WireCommand::StopSharing | WireCommand::ConfirmResponse { .. } => return None,
+    })
 }
 struct Context {
     identity: Arc<Identity>,
@@ -437,6 +969,7 @@ async fn work(
             Some(result)=tasks.join_next()=>{if let Err(e)=result{ctx.status(format!("Connection task failed: {e}"));}},
             Some(command)=commands.recv()=>{
                 let result:Result<()>=match command {
+                    Command::StopSharing=>{ctx.stop.send_modify(|epoch|*epoch=epoch.wrapping_add(1));Ok(())},
                     Command::OfferPin=>{let offer=Offer::new(Instant::now());ctx.send_event(Event::Pin{value:Zeroizing::new(offer.display_pin()),deadline:offer.deadline});*ctx.offer.borrow_mut()=Some(offer);Ok(())},
                     Command::CancelPin=>{ctx.offer.borrow_mut().take();ctx.send_event(Event::PinClosed);Ok(())},
                     Command::Enable=>{
@@ -926,6 +1459,96 @@ pub fn request_show(directory: &std::path::Path) -> Result<()> {
     request_control(directory, "show.request")
 }
 
+#[cfg(test)]
+mod daemon_ui_tests {
+    use super::*;
+
+    #[test]
+    fn ipc_pairing_secrets_and_confirmation_replies_roundtrip() {
+        let command = WireCommand::Pair {
+            address: "192.168.1.5:4243".into(),
+            pin: Zeroizing::new("12345678".into()),
+            expected: None,
+        };
+        let encoded = Zeroizing::new(serde_json::to_vec(&command).unwrap());
+        let decoded: WireCommand = serde_json::from_slice(&encoded).unwrap();
+        assert!(matches!(decoded, WireCommand::Pair { pin, .. } if pin.as_str() == "12345678"));
+
+        let (reply, approval) = oneshot::channel();
+        let mut next_id = 1;
+        let pending = Mutex::new(BTreeMap::new());
+        let event = wire_event(
+            Event::Confirm {
+                fingerprint: "a".repeat(64),
+                name: "Peer".into(),
+                deadline: Instant::now() + Duration::from_secs(30),
+                reply,
+            },
+            &mut next_id,
+            &pending,
+        )
+        .unwrap();
+        let confirmation: WireEvent =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        let WireEvent::Confirm { id, .. } = confirmation else {
+            panic!("confirmation event changed type");
+        };
+        let response = WireCommand::ConfirmResponse { id, answer: true };
+        let WireCommand::ConfirmResponse {
+            id,
+            answer: approved,
+        } = response
+        else {
+            panic!("confirmation response changed type");
+        };
+        pending
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .unwrap()
+            .send(approved)
+            .unwrap();
+        assert!(approval.blocking_recv().unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_remote_ui_keeps_daemon_running_and_commands_reach_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let worker =
+            Worker::start(directory.path().to_owned(), "Daemon test".into(), 0, None).unwrap();
+        let service = tokio::spawn(serve(worker, directory.path().to_owned()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !directory.path().join("daemon.json").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut ui = Worker::connect(directory.path().to_owned()).unwrap();
+        ui.command(Command::SetName("Changed name".into())).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(ui.events.recv().await, Some(Event::Name(name)) if name == "Changed name") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(ui);
+        assert!(is_running(directory.path()).unwrap());
+
+        request_shutdown(directory.path()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), service)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!is_running(directory.path()).unwrap());
+    }
+}
+
 fn request_control(directory: &std::path::Path, filename: &str) -> Result<()> {
     let lock_path = directory.join("instance.lock");
     crate::identity::validate_private(&lock_path)?;
@@ -1365,7 +1988,7 @@ mod control_transport_tests {
                     .send(CaptureEvent::Input(InputEvent::Pointer(
                         PointerEvent::Motion {
                             time: 0,
-                            dx: 100.,
+                            dx: 200.,
                             dy: 0.,
                         },
                     )))

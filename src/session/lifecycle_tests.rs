@@ -21,7 +21,7 @@ impl Session {
         self.capture
             .send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
                 time: 0,
-                dx: 100.,
+                dx: 200.,
                 dy: 0.,
             })))
             .await
@@ -322,6 +322,53 @@ async fn captured_motion_and_keyboard_use_the_control_stream() {
         })
         .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn delayed_key_release_repeats_only_when_the_sender_requests_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut session = Session::start().await;
+            session.hold_inputs().await;
+            let down = Input::Key {
+                code: 30,
+                down: true,
+            };
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                session
+                    .trace
+                    .state
+                    .borrow()
+                    .injected
+                    .iter()
+                    .filter(|&&e| e == down)
+                    .count(),
+                1
+            );
+            protocol::write(&mut session.peer, &Message::Input(down))
+                .await
+                .unwrap();
+            session
+                .trace
+                .wait_for(|s| s.injected.iter().filter(|&&e| e == down).count() == 2)
+                .await;
+            let up = Input::Key {
+                code: 30,
+                down: false,
+            };
+            protocol::write(&mut session.peer, &Message::Input(up))
+                .await
+                .unwrap();
+            session
+                .trace
+                .wait_for(|s| s.injected.last() == Some(&up))
+                .await;
+            session.stop.send_modify(|epoch| *epoch += 1);
+            session.task.await.unwrap().unwrap();
+            Session::assert_released(&session.trace);
+        })
+        .await;
+}
 #[tokio::test]
 async fn local_button_requests_control_return_from_peer() {
     tokio::task::LocalSet::new()
@@ -372,7 +419,10 @@ async fn edge_touch_without_enough_outward_motion_does_not_switch() {
             }).await;
             assert!(premature.is_err(), "Edge touch transferred control too early");
             session.capture.send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
-                time: 1, dx: 76., dy: 0.,
+                time: 1, dx: 171., dy: 0.,
+            }))).await.unwrap();
+            session.capture.send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+                time: 2, dx: 1., dy: 0.,
             }))).await.unwrap();
             loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
@@ -837,7 +887,7 @@ async fn hub_supports_multiple_peers_and_live_layout_updates() {
             capture
                 .send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
                     time: 0,
-                    dx: -100.,
+                    dx: -200.,
                     dy: 0.,
                 })))
                 .await
@@ -899,7 +949,7 @@ async fn check_single_peer_transfer(mode: TransferMode) {
         if mode.can_send() {
         trace.wait_for(|state| state.armed == Some(Side::Right)).await;
         capture.send(CaptureEvent::Begin { point: [999., 400.] }).await.unwrap();
-        capture.send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time: 0, dx: 100., dy: 0. }))).await.unwrap();
+        capture.send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time: 0, dx: 200., dy: 0. }))).await.unwrap();
         capture.send(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time: 1, dx: 10., dy: 0. }))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut entered = false;
@@ -936,6 +986,16 @@ async fn check_single_peer_transfer(mode: TransferMode) {
         protocol::write(&mut remote, &Message::Enter([0.75, 0.6])).await.unwrap();
         if mode.can_receive() {
             trace.wait_for(|state| state.injected.contains(&received)).await;
+            let down = Input::Key { code: 57, down: true };
+            protocol::write(&mut remote, &Message::Input(down)).await.unwrap();
+            trace.wait_for(|s| s.injected.contains(&down)).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(trace.state.borrow().injected.iter().filter(|&&e| e == down).count(), 1);
+            protocol::write(&mut remote, &Message::Input(down)).await.unwrap();
+            trace.wait_for(|s| s.injected.iter().filter(|&&e| e == down).count() == 2).await;
+            let up = Input::Key { code: 57, down: false };
+            protocol::write(&mut remote, &Message::Input(up)).await.unwrap();
+            trace.wait_for(|s| s.injected.last() == Some(&up)).await;
         } else {
             trace.wait_for(|state| state.closed).await;
             assert!(!trace.state.borrow().injected.contains(&received), "Send-only peer accepted remote mouse movement");

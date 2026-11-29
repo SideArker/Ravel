@@ -26,6 +26,18 @@ struct StoredIdentity {
 pub fn fingerprint(cert: &[u8]) -> String {
     hex::encode(Sha256::digest(cert))
 }
+
+pub fn fingerprint_from_disk(directory: &Path) -> Result<String> {
+    let bytes = Zeroizing::new(read_private(&directory.join("identity.json"))?);
+    let stored: StoredIdentity = serde_json::from_slice(&bytes)?;
+    ensure!(stored.version == 1, "Unknown identity format");
+    let cert = hex::decode(&stored.certificate)?;
+    ensure!(
+        !cert.is_empty() && cert.len() <= 2048,
+        "Invalid identity certificate"
+    );
+    Ok(fingerprint(&cert))
+}
 pub fn pretty_fingerprint(value: &str) -> String {
     value
         .as_bytes()
@@ -51,8 +63,16 @@ pub fn private_directory(path: &Path) -> Result<()> {
 /// Keep this file open for the lifetime of the worker. Never unlink a lock file:
 /// a second inode at the same path would permit a second owner.
 pub fn lock_directory(directory: &Path) -> Result<fs::File> {
+    lock_named(directory, "instance.lock", "Ravel state directory")
+}
+
+pub fn lock_named(directory: &Path, name: &str, description: &str) -> Result<fs::File> {
+    ensure!(
+        !name.is_empty() && !name.contains(['/', '\\']),
+        "Invalid lock name"
+    );
     private_directory(directory)?;
-    let path = directory.join("instance.lock");
+    let path = directory.join(name);
     match fs::symlink_metadata(&path) {
         Ok(_) => {
             read_private(&path)?;
@@ -69,9 +89,7 @@ pub fn lock_directory(directory: &Path) -> Result<fs::File> {
     }
     let file = options.open(path)?;
     file.try_lock().map_err(|error| {
-        anyhow::anyhow!(
-            "Cannot lock Ravel state directory (another instance may be running): {error}"
-        )
+        anyhow::anyhow!("Cannot lock {description} (another instance may be running): {error}")
     })?;
     Ok(file)
 }
