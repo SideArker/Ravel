@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const MAX_CONTROL_FRAME: usize = 4096;
 pub const MAX_CLIPBOARD_TEXT: usize = 16 * 1024;
 // JSON escapes a UTF-8 byte into at most six bytes (e.g. a control character).
@@ -35,7 +35,12 @@ pub enum Message {
     Input(Input),
     Leave,
     ReturnControl,
-    Ping,
+    Ping {
+        id: u64,
+    },
+    Pong {
+        id: u64,
+    },
     Stop,
 }
 
@@ -163,7 +168,22 @@ mod tests {
             panic!("expected Layout");
         };
         assert_eq!(read_back, layout);
-        assert_eq!(VERSION, 7);
+        assert_eq!(VERSION, 8);
+    }
+    #[tokio::test]
+    async fn latency_probe_messages_roundtrip() {
+        for (message, expect_pong) in [
+            (Message::Ping { id: 42 }, false),
+            (Message::Pong { id: 42 }, true),
+        ] {
+            let mut bytes = Vec::new();
+            write(&mut bytes, &message).await.unwrap();
+            let decoded = read(&mut bytes.as_slice()).await.unwrap();
+            assert!(matches!(
+                (decoded, expect_pong),
+                (Message::Ping { id: 42 }, false) | (Message::Pong { id: 42 }, true)
+            ));
+        }
     }
     #[tokio::test]
     async fn clipboard_limit_counts_utf8_bytes_and_json_escapes_roundtrip() {

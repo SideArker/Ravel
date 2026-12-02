@@ -342,7 +342,9 @@ async fn control<S: AsyncRead + AsyncWrite + Unpin + 'static>(
                             backend.arm(layout.transfer.can_send().then_some(layout.side)).await?;
                         }
                     },
-                    Message::Ping=>{},Message::Stop=>{signals.stop_request.send_modify(|e| *e=e.wrapping_add(1));return Ok(());},
+                    Message::Ping { id } => send(&outgoing, Message::Pong { id })?,
+                    Message::Pong { .. } => {},
+                    Message::Stop=>{signals.stop_request.send_modify(|e| *e=e.wrapping_add(1));return Ok(());},
                     _=>bail!("Unexpected message in control session"),
                 }
             },
@@ -398,7 +400,7 @@ async fn control<S: AsyncRead + AsyncWrite + Unpin + 'static>(
                     }
                 }
             },
-            _=heartbeat.tick()=>{backend.check_geometry()?;ensure!(signals.store.borrow().trusted(&signals.fingerprint),"Peer trust revoked");send(&outgoing,Message::Ping)?;},
+            _=heartbeat.tick()=>{backend.check_geometry()?;ensure!(signals.store.borrow().trusted(&signals.fingerprint),"Peer trust revoked");send(&outgoing,Message::Ping { id: 0 })?;},
             _=tick.tick()=>{if backend.maintenance()? {signals.stop_request.send_modify(|e| *e=e.wrapping_add(1));send_stop(&urgent_stop).await;return Ok(());}
                 if handoff.as_ref().is_some_and(|gate|gate.expired(Instant::now())){handoff=None;backend.arm(None).await?;rearm_at=Some(Instant::now()+Duration::from_millis(350));let _=signals.feedback.try_send(Feedback::Handoff{progress:0.,incoming:false});}
                 if rearm_at.is_some_and(|t|Instant::now()>=t) && direction==Direction::Local{backend.arm(layout.transfer.can_send().then_some(layout.side)).await?;rearm_at=None;}},
@@ -453,6 +455,14 @@ struct HubGate {
 
 struct PeerSession {
     session_id: u64,
+    initiator: bool,
+    ping_id: u64,
+    pending_ping: Option<u64>,
+    ping_sent_at: Rc<Cell<Option<(u64, Instant)>>>,
+    rtt_ms: Option<u64>,
+    write_ms_max: Rc<Cell<u64>>,
+    input_count: u64,
+    inject_ms_max: u64,
     remote_clipboard: Rc<Cell<bool>>,
     advertised_clipboard: bool,
     clipboard_received: Option<Instant>,
@@ -472,6 +482,7 @@ fn is_current_session(current_id: Option<u64>, event_id: u64) -> bool {
 struct ReadyPeer {
     stream: Box<dyn StreamIo>,
     fingerprint: String,
+    initiator: bool,
     remote_display: Display,
     remote_desktop: Display,
     layout: Layout,
@@ -677,6 +688,7 @@ pub(crate) async fn run_hub_inner(
     initial_backend: Option<Backend>,
     mut clipboard: crate::clipboard::Service,
 ) -> Result<()> {
+    let diagnostics = std::env::var("RAVEL_DEBUG").as_deref() == Ok("1");
     let mut backend: Option<Backend> = initial_backend;
     let mut peers: BTreeMap<String, PeerSession> = BTreeMap::new();
     let mut direction = HubDirection::Local;
@@ -800,6 +812,7 @@ pub(crate) async fn run_hub_inner(
                                 Ok::<_, anyhow::Error>(ReadyPeer {
                                     stream,
                                     fingerprint,
+                                    initiator,
                                     remote_display,
                                     remote_desktop,
                                     layout: resolved,
@@ -936,6 +949,11 @@ pub(crate) async fn run_hub_inner(
                         let fp_write = ready.fingerprint.clone();
                         let incoming_err = incoming_tx.clone();
                         let write_session_id = session_id;
+                        let write_ms_max = Rc::new(Cell::new(0_u64));
+                        let writer_write_ms_max = write_ms_max.clone();
+                        let writer_diagnostics = diagnostics;
+                        let ping_sent_at = Rc::new(Cell::new(None));
+                        let writer_ping_sent_at = ping_sent_at.clone();
                         let writer_task = tokio::task::spawn_local(async move {
                             loop {
                                 let (message, ack) = tokio::select! {
@@ -954,10 +972,18 @@ pub(crate) async fn run_hub_inner(
                                     }
                                     else => break,
                                 };
+                                let started = writer_diagnostics.then(Instant::now);
                                 let result = match tokio::time::timeout(Duration::from_secs(2), protocol::write(&mut writer, &message)).await {
                                     Ok(r) => r,
                                     Err(_) => Err(anyhow!("Peer write timeout")),
                                 };
+                                if let Some(started) = started {
+                                    let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                                    writer_write_ms_max.set(writer_write_ms_max.get().max(elapsed_ms));
+                                }
+                                if result.is_ok() && let Message::Ping { id } = message {
+                                    writer_ping_sent_at.set(Some((id, Instant::now())));
+                                }
                                 if let Err(error) = result {
                                     let _ = incoming_err.send((fp_write.clone(), write_session_id, Err(error))).await;
                                     break;
@@ -980,6 +1006,14 @@ pub(crate) async fn run_hub_inner(
                             ready.fingerprint.clone(),
                             PeerSession {
                                 session_id,
+                                initiator: ready.initiator,
+                                ping_id: 0,
+                                pending_ping: None,
+                                ping_sent_at,
+                                rtt_ms: None,
+                                write_ms_max,
+                                input_count: 0,
+                                inject_ms_max: 0,
                                 remote_clipboard,
                                 advertised_clipboard: false,
                                 clipboard_received: None,
@@ -1061,7 +1095,16 @@ pub(crate) async fn run_hub_inner(
                         Message::Input(event) => {
                             ensure!(matches!(&direction, HubDirection::Receiving(from) if from == &fp), "Input without active remote ownership");
                             if let Some(b) = backend.as_mut() {
-                                b.inject(event.validate()?)?;
+                                if diagnostics {
+                                    let started = Instant::now();
+                                    b.inject(event.validate()?)?;
+                                    if let Some(peer) = peers.get_mut(&fp) {
+                                        peer.input_count = peer.input_count.saturating_add(1);
+                                        peer.inject_ms_max = peer.inject_ms_max.max(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                                    }
+                                } else {
+                                    b.inject(event.validate()?)?;
+                                }
                             }
                         }
                         Message::Leave => {
@@ -1119,7 +1162,21 @@ pub(crate) async fn run_hub_inner(
                                 clipboard.apply(text);
                             }
                         }
-                        Message::Ping => {}
+                        Message::Ping { id } => {
+                            send(&peers[&fp].outgoing, Message::Pong { id })?;
+                        }
+                        Message::Pong { id } => {
+                            if let Some(peer) = peers.get_mut(&fp)
+                                && peer.pending_ping == Some(id)
+                            {
+                                if let Some((sent_id, sent)) = peer.ping_sent_at.get()
+                                    && sent_id == id
+                                {
+                                    peer.rtt_ms = Some(sent.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                                    peer.pending_ping = None;
+                                }
+                            }
+                        }
                         Message::Stop => {
                             remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                         }
@@ -1146,7 +1203,7 @@ pub(crate) async fn run_hub_inner(
                 };
                 match event {
                     CaptureEvent::Begin { point: entry } => {
-                        if std::env::var("RAVEL_DEBUG").as_deref() == Ok("1") {
+                        if diagnostics {
                             eprintln!("[ravel] native edge entered: {side_hint:?}");
                         }
                         if direction != HubDirection::Local || rearm_at.is_some() {
@@ -1315,10 +1372,23 @@ pub(crate) async fn run_hub_inner(
                         remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
                         continue;
                     }
-                    if let Some(peer) = peers.get(&fp)
-                        && send(&peer.outgoing, Message::Ping).is_err()
-                    {
-                        remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
+                    if let Some(peer) = peers.get_mut(&fp) {
+                        let queue_used = peer.outgoing.max_capacity() - peer.outgoing.capacity();
+                        let write_ms = peer.write_ms_max.replace(0);
+                        let inject_ms = std::mem::take(&mut peer.inject_ms_max);
+                        let input_count = std::mem::take(&mut peer.input_count);
+                        if diagnostics {
+                            eprintln!("[ravel diagnostic] peer={} probe_role={} rtt_ms={} tx_queue={} write_max_ms={} input_count={} inject_max_ms={}", &fp[..8], if peer.initiator { "initiator" } else { "responder" }, peer.rtt_ms.map_or_else(|| "pending".into(), |ms| ms.to_string()), queue_used, write_ms, input_count, inject_ms);
+                        }
+                        if peer.initiator && peer.pending_ping.is_none() {
+                            let id = peer.ping_id.wrapping_add(1);
+                            if send(&peer.outgoing, Message::Ping { id }).is_err() {
+                                remove_peer(&fp, false, &mut peers, &mut backend, &mut direction, &mut held, &mut handoff, &mut rearm_at, handshakes.len(), &signals, &clipboard).await;
+                                continue;
+                            }
+                            peer.ping_id = id;
+                            peer.pending_ping = Some(id);
+                        }
                     }
                 }
             },

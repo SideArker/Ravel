@@ -42,7 +42,7 @@ device** if it is not connected. With exactly one paired device saved, Ravel
 also tries to reconnect automatically on startup. A PIN is only needed for
 first pairing or after unpairing.
 
-Both devices must run this development build (protocol version 7). Older released builds cannot connect to it. The connection is
+Both devices must run this development build (protocol version 8). Older released builds cannot connect to it. The connection is
 OS-neutral: Linux↔Linux, Windows↔Windows, macOS↔macOS and mixed-OS pairs use the same pairing
 and TLS session, subject to the local backend working on each endpoint. See the
 [compatibility plan](compatibility.md) for desktop coverage and remaining native QA.
@@ -151,6 +151,36 @@ must actually move. Cross back, test the reverse direction in **Both directions*
 then test each one-way choice and restart both apps to check it persists.
 The fast `single_peer` regression checks the real hub handshake and motion
 frames using test input adapters; it does not certify physical capture/injection.
+
+### Collecting a two-PC connection trace
+
+Run the same protocol-8 development build on both PCs and stop any installed
+background copy first. Each PC writes its own console log; no clock sync or
+manual timestamp matching is needed for RTT because the initiator measures a
+Ping/Pong round trip. Logs contain transport timings and counters, not input or
+clipboard contents.
+
+Linux/macOS shell on PC A (change `pc-a` to `pc-b` on PC B):
+
+```sh
+RAVEL_DEBUG=1 target/debug/ravel --foreground 2>&1 | tee "$HOME/ravel-pc-a.log"
+```
+
+Windows PowerShell on PC A (change `pc-a` to `pc-b` on PC B):
+
+```powershell
+$env:RAVEL_DEBUG = '1'
+.\target\debug\ravel.exe --foreground 2>&1 | Tee-Object -FilePath "$env:TEMP\ravel-pc-a.log"
+```
+
+Connect the peers, use the pointer normally for about a minute, then reproduce
+the cuts/lag and note the approximate moment. Stop Ravel on both PCs and compare
+the log lines for that interval. `rtt_ms` points to network delay/jitter;
+persistently nonzero `tx_queue` or high `write_max_ms` points to outbound
+transport backlog; high `inject_max_ms` points to the receiving OS input backend.
+Only the connection initiator reports RTT; the other log reports the responder
+role and its local write/injection measurements. Share both files together with
+the OS, Wi-Fi band, and whether either PC was on Ethernet.
 
 ## Fullscreen applications
 

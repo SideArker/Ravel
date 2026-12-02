@@ -1,4 +1,4 @@
-# Protocol and threat model (version 7)
+# Protocol and threat model (version 8)
 
 Ravel is an IPv4 LAN application for paired devices. Discovery is an untrusted hint.
 Names and addresses never authorize input. No backend, UDP input, plaintext
@@ -73,7 +73,9 @@ request after Leave is harmless. Conflicting ownership still fails the session.
 Older peers are excluded
 by the version check and discovery filter, so both devices must update together.
 
-Heartbeats every 1 second, inbound inactivity timeout 4 seconds. Read/write and
+Heartbeats use one-second `Ping`/`Pong` probes; the connection initiator measures
+round-trip time with a sequence ID, so the two device clocks do not need to agree.
+Inbound inactivity timeout is 4 seconds. Read/write and
 handshake operations have deadlines. The complete display exchange (write and
 read) has a five-second deadline and is interruptible by stop before capture is
 armed. Trust and stop state are checked again after that exchange. Input queues are bounded; congestion closes
@@ -121,6 +123,14 @@ and remove vanished services. Only private/link-local IPv4 peers/endpoints are
 accepted; loopback is reserved for tests. Public Internet/IPv6 are not supported.
 No UPnP or firewall changes are performed. Manual host:port resolves dynamically
 and is subject to the same LAN restrictions and authentication gates.
+
+## Opt-in connection diagnostics
+
+With `RAVEL_DEBUG=1`, each peer logs one diagnostic summary per second: measured
+round-trip time, outbound queue occupancy, maximum socket-write time, received
+input count and maximum local input-injection time. These summaries contain no
+input values, clipboard text, PINs or secrets. Redirect each machine's console
+output to its own file when collecting a two-device trace.
 
 An attacker can spoof discovery, flood sockets or consume a pairing offer's limited
 guesses (denial of service), but cannot trigger injection without trust and an

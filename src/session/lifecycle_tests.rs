@@ -312,7 +312,7 @@ async fn captured_motion_and_keyboard_use_the_control_stream() {
                         assert!(point_valid([x, y]));
                         inputs += 1;
                     }
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Unexpected capture message"),
                 }
             }
@@ -384,7 +384,7 @@ async fn local_button_requests_control_return_from_peer() {
             loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::ReturnControl => break,
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected control return request"),
                 }
             }
@@ -412,7 +412,7 @@ async fn edge_touch_without_enough_outward_motion_does_not_switch() {
                 loop {
                     match protocol::read(&mut session.peer).await.unwrap() {
                         Message::Enter(_) => break,
-                        Message::Ping => {},
+                        Message::Ping { .. } | Message::Pong { .. } => {},
                         _ => panic!("Unexpected session message"),
                     }
                 }
@@ -427,7 +427,7 @@ async fn edge_touch_without_enough_outward_motion_does_not_switch() {
             loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::Enter(_) => break,
-                    Message::Ping => {},
+                    Message::Ping { .. } | Message::Pong { .. } => {},
                     _ => panic!("Expected handoff after resistance"),
                 }
             }
@@ -451,7 +451,7 @@ async fn peer_can_return_control_without_stopping_sharing() {
             loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::Enter(_) => break,
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected handoff"),
                 }
             }
@@ -461,7 +461,7 @@ async fn peer_can_return_control_without_stopping_sharing() {
             loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::Leave => break,
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected leave"),
                 }
             }
@@ -506,7 +506,7 @@ async fn only_the_selected_monitor_edge_enters_the_peer() {
             let point = loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::Enter(point) => break point,
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected entry from selected monitor"),
                 }
             };
@@ -543,7 +543,7 @@ async fn remote_motion_can_reach_another_local_monitor_and_return() {
             let entry = loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::Enter(point) => break point,
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected entry"),
                 }
             };
@@ -563,7 +563,7 @@ async fn remote_motion_can_reach_another_local_monitor_and_return() {
                         assert!(x > 0.5);
                         break;
                     }
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected motion onto another monitor"),
                 }
             }
@@ -579,7 +579,7 @@ async fn remote_motion_can_reach_another_local_monitor_and_return() {
             loop {
                 match protocol::read(&mut session.peer).await.unwrap() {
                     Message::Leave => break,
-                    Message::Ping => {}
+                    Message::Ping { .. } | Message::Pong { .. } => {}
                     _ => panic!("Expected return from the handoff monitor"),
                 }
             }
@@ -853,7 +853,7 @@ async fn hub_supports_multiple_peers_and_live_layout_updates() {
 
             let read_non_ping = async |peer: &mut DuplexStream| loop {
                 let m = protocol::read(peer).await.unwrap();
-                if !matches!(m, Message::Ping) {
+                if !matches!(m, Message::Ping { .. } | Message::Pong { .. }) {
                     return m;
                 }
             };
@@ -961,7 +961,7 @@ async fn check_single_peer_transfer(mode: TransferMode) {
                 match protocol::read(&mut remote).await.unwrap() {
                     Message::Enter(_) => entered = true,
                     Message::Input(Input::Motion { .. }) => { assert!(entered); break; }
-                    Message::Ping => {},
+                    Message::Ping { .. } | Message::Pong { .. } => {},
                     _ => panic!("Expected transferred mouse motion"),
                 }
             }
@@ -1197,7 +1197,7 @@ async fn clipboard_hub_requires_mutual_opt_in_and_stops_on_disable_and_disconnec
                             assert_eq!(text, "new local copy 🦀");
                             break;
                         }
-                        Message::Ping => {}
+                        Message::Ping { .. } | Message::Pong { .. } => {}
                         _ => panic!("Unexpected frame"),
                     }
                 }
